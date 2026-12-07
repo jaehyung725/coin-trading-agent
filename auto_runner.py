@@ -17,7 +17,7 @@ from uuid import UUID
 from zipfile import BadZipFile
 
 from agent import history_size, paper_tick, recent_candles, record_hourly_return
-from cloud_comparison import build_cloud_comparison, read_cloud_comparison, update_cloud_comparison
+from cloud_comparison import build_cloud_comparison, read_active_comparisons, update_cloud_comparison
 from llm_strategy import AUTO_STRATEGIES, LLM_STRATEGY
 from operation_logs import operation_logger
 from rapid_paper import rapid_tick
@@ -65,7 +65,7 @@ def finish_cloud_comparison(base, job, now):
                 if auto_enabled(db):
                     set_auto_enabled(db, False)
                     changed.append(path)
-    update_cloud_comparison(base, now, report, cutoff=cutoff, ended_early=now < deadline)
+    update_cloud_comparison(base, job, now, report, cutoff=cutoff, ended_early=now < deadline)
     return changed
 
 
@@ -135,47 +135,58 @@ def process_database(path, *, now, candle_loader):
                 record_hourly_return(db, result["return_pct"], datetime.fromisoformat(result["time"]))
 
 
+def process_comparison(base, job, files, *, now, candle_loader, sweep_started):
+    updated = {}
+    cutoff = datetime.fromisoformat(job.cutoff)
+    for strategy, name in strategy_files(job.market).items():
+        if name not in files or (job.strategies is not None and strategy not in job.strategies):
+            continue
+        path = base.parent / name
+        path.write_bytes(files[name])
+        if now + timedelta(seconds=time.monotonic() - sweep_started) >= cutoff:
+            continue
+        try:
+            process_database(path, now=now, candle_loader=candle_loader)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
+            LOGGER.warning("Could not evaluate automatic strategy file=%s type=%s", name, type(error).__name__)
+            path.write_bytes(files[name])
+            continue
+        if now + timedelta(seconds=time.monotonic() - sweep_started) >= cutoff:
+            path.write_bytes(files[name])
+            continue
+        data = path.read_bytes()
+        if data != files[name]:
+            updated[name] = data
+    checked_at = now + timedelta(seconds=time.monotonic() - sweep_started)
+    if checked_at >= cutoff:
+        changed = finish_cloud_comparison(base, job, checked_at)
+        updated.update((path.name, path.read_bytes()) for path in changed)
+    elif not job.last_check or checked_at - datetime.fromisoformat(job.last_check) >= timedelta(minutes=1):
+        update_cloud_comparison(base, job, checked_at)
+        updated[base.name] = base.read_bytes()
+    return updated
+
+
 def process_snapshot(config, row, *, now, candle_loader, cloud_cutoff=None):
     user_id = str(UUID(row["user_id"]))
     files = unpack(row["snapshot"])
     updated = {}
     sweep_started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="paper-worker-") as directory:
-        root = Path(directory)
-        base = root / "paper.sqlite3"
+        base = Path(directory) / "paper.sqlite3"
         base.write_bytes(files[base.name])
-        cloud_state = read_cloud_comparison(base)
-        if cloud_state is None or cloud_state.report is not None:
-            return
-        cutoff = datetime.fromisoformat(cloud_state.cutoff)
-        if cloud_cutoff is not None and cutoff != cloud_cutoff:
-            return
-        for strategy, name in strategy_files(cloud_state.market).items():
-            if name not in files or (cloud_state.strategies is not None and strategy not in cloud_state.strategies):
-                continue
-            path = root / name
-            path.write_bytes(files[name])
-            if now + timedelta(seconds=time.monotonic() - sweep_started) >= cutoff:
+        jobs = read_active_comparisons(base)
+        for job in sorted(jobs.values(), key=lambda item: datetime.fromisoformat(item.cutoff)):
+            if cloud_cutoff is not None and datetime.fromisoformat(job.cutoff) != cloud_cutoff:
                 continue
             try:
-                process_database(path, now=now, candle_loader=candle_loader)
+                changed = process_comparison(base, job, files, now=now, candle_loader=candle_loader,
+                                             sweep_started=sweep_started)
             except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
-                LOGGER.warning("Could not evaluate automatic strategy file=%s type=%s", name, type(error).__name__)
-                path.write_bytes(files[name])
+                LOGGER.warning("Could not process reservation market=%s type=%s", job.market, type(error).__name__)
+                base.write_bytes(updated.get(base.name, files[base.name]))
                 continue
-            if now + timedelta(seconds=time.monotonic() - sweep_started) >= cutoff:
-                path.write_bytes(files[name])
-                continue
-            data = path.read_bytes()
-            if data != files[name]:
-                updated[name] = data
-        checked_at = now + timedelta(seconds=time.monotonic() - sweep_started)
-        if checked_at >= cutoff:
-            changed = finish_cloud_comparison(base, cloud_state, checked_at)
-            updated.update((path.name, path.read_bytes()) for path in changed)
-        elif not cloud_state.last_check or now - datetime.fromisoformat(cloud_state.last_check) >= timedelta(minutes=1):
-            update_cloud_comparison(base, now)
-            updated[base.name] = base.read_bytes()
+            updated.update(changed)
     if updated:
         try:
             publish_account_snapshot(config, user_id, row["revision"], {**files, **updated})

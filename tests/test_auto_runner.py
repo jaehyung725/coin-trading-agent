@@ -11,7 +11,7 @@ from uuid import UUID
 
 from agent import Candle, initialize_account
 from auto_runner import auto_enabled, finish_cloud_comparison, process_snapshot, set_auto_enabled, worker_online, write_heartbeat
-from cloud_comparison import read_cloud_comparison, read_cloud_reports, schedule_cloud_comparison, update_cloud_comparison
+from cloud_comparison import read_active_comparisons, read_cloud_reports, schedule_cloud_comparison, update_cloud_comparison
 from scheduled_comparison import strategy_filename
 from supabase_accounts import SupabaseError, pack, unpack
 
@@ -27,11 +27,11 @@ class RunnerTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.db_path = self.root / NAME
-        manual_path = self.root / "paper.sqlite3"
+        manual_path = self.root / "fixture.sqlite3"
         with closing(sqlite3.connect(manual_path)) as db, db:
             initialize_account(db, {"cash": 1000}, 1000)
         schedule_cloud_comparison(manual_path, NOW + timedelta(days=1), strategies=("sma20",))
-        update_cloud_comparison(manual_path, NOW)
+        update_cloud_comparison(manual_path, read_active_comparisons(manual_path)["KRW-BTC"], NOW)
         self.manual = manual_path.read_bytes()
         with closing(sqlite3.connect(self.db_path)) as db, db:
             initialize_account(db, {
@@ -148,7 +148,8 @@ class RunnerTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as db:
             self.assertFalse(auto_enabled(db))
         base.write_bytes(files[base.name])
-        job = read_cloud_comparison(base)
+        self.assertFalse(read_active_comparisons(base))
+        job = read_cloud_reports(base)[0]
         self.assertIn("SMA 20", job.report)
         self.assertIn("+0.0000%", job.report)
         self.assertIn("2026-01-02 00:00 ~ 2026-01-02 19:00 KST", job.report)
@@ -171,7 +172,7 @@ class RunnerTests(unittest.TestCase):
             publish.reset_mock()
             process_snapshot(self.config, self.row(files=files), now=NOW, candle_loader=self.loader, cloud_cutoff=NOW)
         base.write_bytes(publish.call_args.args[3][base.name])
-        report = read_cloud_comparison(base).report
+        report = read_cloud_reports(base)[0].report
         self.assertIn("# KRW-ETH 자동매매 전략 수익률 비교", report)
         self.assertNotIn("볼린저", report)
 
@@ -180,15 +181,15 @@ class RunnerTests(unittest.TestCase):
         with closing(sqlite3.connect(base)) as db, db:
             db.execute("CREATE TABLE cloud_btc_comparison (id INTEGER PRIMARY KEY, cutoff TEXT, last_check TEXT, report TEXT)")
             db.execute("INSERT INTO cloud_btc_comparison VALUES (1, ?, NULL, 'legacy report')", (NOW.isoformat(),))
-        self.assertEqual(read_cloud_comparison(base).market, "KRW-BTC")
-        self.assertEqual(read_cloud_comparison(base).report, "legacy report")
+        self.assertEqual(read_cloud_reports(base)[0].market, "KRW-BTC")
+        self.assertEqual(read_cloud_reports(base)[0].report, "legacy report")
         schedule_cloud_comparison(base, NOW + timedelta(days=1), "KRW-ETH")
-        job = read_cloud_comparison(base)
+        job = read_active_comparisons(base)["KRW-ETH"]
         self.assertEqual(job.market, "KRW-ETH")
         self.assertIsNone(job.report)
-        self.assertEqual([report.report for report in read_cloud_reports(base, job)], ["legacy report"])
-        update_cloud_comparison(base, NOW + timedelta(days=1), "ETH report")
-        reports = read_cloud_reports(base, read_cloud_comparison(base))
+        self.assertEqual([report.report for report in read_cloud_reports(base)], ["legacy report"])
+        update_cloud_comparison(base, job, NOW + timedelta(days=1), "ETH report")
+        reports = read_cloud_reports(base)
         self.assertEqual({entry.market: entry.report for entry in reports},
                          {"KRW-BTC": "legacy report", "KRW-ETH": "ETH report"})
 
@@ -198,15 +199,16 @@ class RunnerTests(unittest.TestCase):
         for day in range(5):
             cutoff = NOW + timedelta(days=day)
             schedule_cloud_comparison(base, cutoff, started_at=cutoff - timedelta(hours=12))
-            update_cloud_comparison(base, cutoff, f"Report {day}")
+            update_cloud_comparison(base, read_active_comparisons(base)["KRW-BTC"], cutoff, f"Report {day}")
 
         cutoff = NOW + timedelta(days=4, hours=2)
         early = cutoff - timedelta(minutes=5)
         schedule_cloud_comparison(base, cutoff, started_at=cutoff - timedelta(hours=1))
-        update_cloud_comparison(base, early, "Early report", cutoff=early, ended_early=True)
-        update_cloud_comparison(base, cutoff, "Retry report", cutoff=cutoff)
+        job = read_active_comparisons(base)["KRW-BTC"]
+        update_cloud_comparison(base, job, early, "Early report", cutoff=early, ended_early=True)
+        update_cloud_comparison(base, job, cutoff, "Retry report", cutoff=cutoff)
 
-        reports = read_cloud_reports(base, read_cloud_comparison(base))
+        reports = read_cloud_reports(base)
         self.assertEqual([entry.report for entry in reports],
                          ["Early report", "Report 4", "Report 3", "Report 2", "Report 1", "Report 0"])
         self.assertEqual(reports[0].status, "중간 종료")
@@ -218,6 +220,7 @@ class RunnerTests(unittest.TestCase):
         base.touch()
         start = NOW - timedelta(minutes=30)
         schedule_cloud_comparison(base, NOW + timedelta(hours=2), started_at=start)
+        schedule_cloud_comparison(base, NOW + timedelta(hours=3), "KRW-ETH", started_at=start)
         eth = self.root / strategy_filename("KRW-ETH", "sma20")
         eth.write_bytes(self.db_path.read_bytes())
         with closing(sqlite3.connect(self.db_path)) as db, db:
@@ -228,11 +231,42 @@ class RunnerTests(unittest.TestCase):
                 ((NOW - timedelta(minutes=1)).isoformat(), "HOLD"),
                 ((NOW + timedelta(minutes=1)).isoformat(), "HOLD"),
             ])
-        finish_cloud_comparison(base, read_cloud_comparison(base), NOW)
-        job = read_cloud_comparison(base)
+        finish_cloud_comparison(base, read_active_comparisons(base)["KRW-BTC"], NOW)
+        self.assertEqual(set(read_active_comparisons(base)), {"KRW-ETH"})
+        job = read_cloud_reports(base)[0]
         self.assertEqual(job.cutoff, NOW.isoformat())
         self.assertIn("2026-01-02 18:30 ~ 2026-01-02 19:00 KST", job.report)
         self.assertIn("| 0 / 0 | 1 |", job.report)
         with closing(sqlite3.connect(self.db_path)) as db, closing(sqlite3.connect(eth)) as other:
             self.assertFalse(auto_enabled(db))
             self.assertTrue(auto_enabled(other))
+
+    def test_worker_finishes_two_markets_independently_with_a_legacy_active_reservation(self):
+        base = self.root / "paper.sqlite3"
+        with closing(sqlite3.connect(base)) as db, db:
+            db.execute("CREATE TABLE cloud_btc_comparison (id INTEGER PRIMARY KEY, cutoff TEXT, last_check TEXT, report TEXT)")
+            db.execute("INSERT INTO cloud_btc_comparison VALUES (1, ?, NULL, NULL)", (NOW.isoformat(),))
+        eth_cutoff = NOW + timedelta(hours=1)
+        schedule_cloud_comparison(base, eth_cutoff, "KRW-ETH", strategies=("sma20",))
+        with self.assertRaises(ValueError):
+            schedule_cloud_comparison(base, eth_cutoff)
+        eth_name = strategy_filename("KRW-ETH", "sma20")
+        database = self.db_path.read_bytes()
+        files = {base.name: base.read_bytes(), NAME: database, eth_name: database}
+        with (patch("auto_runner.process_database") as process,
+              patch("auto_runner.publish_account_snapshot") as publish):
+            process_snapshot(self.config, self.row(files=files), now=NOW - timedelta(minutes=1),
+                             candle_loader=self.loader)
+            self.assertEqual([call.args[0].name for call in process.call_args_list], [NAME, eth_name])
+            files = publish.call_args.args[3]
+            process.reset_mock()
+            process_snapshot(self.config, self.row(files=files), now=NOW, candle_loader=self.loader)
+            self.assertEqual([call.args[0].name for call in process.call_args_list], [eth_name])
+            files = publish.call_args.args[3]
+            base.write_bytes(files[base.name])
+            self.assertEqual(set(read_active_comparisons(base)), {"KRW-ETH"})
+            self.assertEqual([entry.market for entry in read_cloud_reports(base)], ["KRW-BTC"])
+            process_snapshot(self.config, self.row(files=files), now=eth_cutoff, candle_loader=self.loader)
+        base.write_bytes(publish.call_args.args[3][base.name])
+        self.assertFalse(read_active_comparisons(base))
+        self.assertEqual([entry.market for entry in read_cloud_reports(base)], ["KRW-ETH", "KRW-BTC"])

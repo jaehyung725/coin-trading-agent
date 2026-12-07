@@ -15,7 +15,7 @@ from streamlit.testing.v1 import AppTest
 import agent
 import supabase_accounts as auth
 from auto_runner import process_snapshot
-from cloud_comparison import read_cloud_comparison, read_cloud_reports
+from cloud_comparison import read_active_comparisons, read_cloud_reports
 from dashboard import account_performance, trade_source
 from price_colors import NEGATIVE, POSITIVE, direction_color
 
@@ -280,6 +280,25 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(any("예약 종목 KRW-ETH" in caption.value for caption in app.caption))
         self.assertTrue(any("볼린저 밴드, SMA 20" in caption.value for caption in app.caption))
 
+    def test_reserve_two_coins_and_end_only_one_in_the_dashboard(self):
+        app = self.app()
+        self.login(app, USER_EMAIL, "initial-password")
+        self.select_mode(app, "자동매매")
+        self.reserve(app, "bollinger", "sma20")
+        self.assertTrue(app.button(key="cloud-comparison-reserve").proto.disabled)
+        app.selectbox(key="cloud-comparison-market").select("KRW-ETH").run()
+        self.reserve(app, "sma20")
+        self.assertTrue(app.button(key="cloud-comparison-stop:KRW-BTC"))
+        self.assertTrue(app.button(key="cloud-comparison-stop:KRW-ETH"))
+        self.assertTrue(app.button(key="cloud-comparison-reserve").proto.disabled)
+        app.button(key="cloud-comparison-stop:KRW-BTC").click().run()
+        self.assertFalse(app.exception)
+        base = Path(app.session_state["account-directory"].name) / "paper.sqlite3"
+        self.assertEqual(set(read_active_comparisons(base)), {"KRW-ETH"})
+        self.assertEqual([(report.market, report.status) for report in read_cloud_reports(base)],
+                         [("KRW-BTC", "중간 종료")])
+        self.assertTrue(app.button(key="cloud-comparison-stop:KRW-ETH"))
+
     def test_manual_tabs_keep_order_cancellation_and_cash_controls_working(self):
         app = self.app()
         self.login(app, USER_EMAIL, "initial-password")
@@ -528,7 +547,7 @@ class DashboardTests(unittest.TestCase):
         base = root / "paper.sqlite3"
         selected = root / "paper-auto-KRW-BTC.sqlite3"
         other = root / "paper-auto-KRW-BTC-sma20-v1.sqlite3"
-        archive = read_cloud_reports(base, read_cloud_comparison(base))
+        archive = read_cloud_reports(base)
         self.assertEqual(len(archive), 1)
         sibling_data = other.read_bytes()
         with closing(sqlite3.connect(selected)) as db:
@@ -547,7 +566,7 @@ class DashboardTests(unittest.TestCase):
             self.assertFalse({"leverage_positions", "auto_run_log", "auto_schedule"} & tables)
             self.assertEqual(db.execute("SELECT return_pct FROM returns_by_hour").fetchall(), [(0.0,)])
         self.assertEqual(other.read_bytes(), sibling_data)
-        self.assertEqual(read_cloud_reports(base, read_cloud_comparison(base)), archive)
+        self.assertEqual(read_cloud_reports(base), archive)
 
     def test_bulk_reset_clears_all_strategies_for_selected_coin(self):
         app = self.app()
@@ -568,7 +587,7 @@ class DashboardTests(unittest.TestCase):
         base = root / "paper.sqlite3"
         eth_path = root / "paper-auto-KRW-ETH.sqlite3"
         eth_before = eth_path.read_bytes()
-        reports_before = read_cloud_reports(base, read_cloud_comparison(base))
+        reports_before = read_cloud_reports(base)
         self.assertEqual(len(reports_before), 2)
         self.assertTrue(app.button(key=reset_key).proto.disabled)
         app.checkbox(key="reset-auto-account-confirm:all:KRW-BTC").check().run()
@@ -579,7 +598,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT cash, units, trades FROM account").fetchone(), (1_000_000, 0, 0))
                 self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='leverage_positions'").fetchone())
         self.assertEqual(eth_path.read_bytes(), eth_before)
-        self.assertEqual(read_cloud_reports(base, read_cloud_comparison(base)), reports_before)
+        self.assertEqual(read_cloud_reports(base), reports_before)
 
     def test_restart_records_status_and_worker_fill_appears_in_combined_history(self):
         app = self.app()

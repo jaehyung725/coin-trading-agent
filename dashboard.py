@@ -31,7 +31,7 @@ from rapid_paper import activate_rapid_strategy, DEFAULT_LEVERAGE
 from strategies import ENTRY_PERCENTAGES, LEVERAGE_LEVELS, STRATEGIES, STRATEGY_VERSION, indicator_series
 from price_colors import NEGATIVE, NEUTRAL, POSITIVE, direction_color
 from auto_report import auto_reports_html, build_auto_report, interpret_report, report_breakdown, report_metrics
-from cloud_comparison import ComparisonReport, read_cloud_comparison, read_cloud_reports, schedule_cloud_comparison
+from cloud_comparison import ComparisonReport, read_active_comparisons, read_cloud_reports, schedule_cloud_comparison
 from operation_logs import operation_logger
 from scheduled_comparison import (DEFAULT_MARKET, JOB_FILE, activation_times, collect_report, comparison_day,
                                   comparison_table, strategy_filename, strategy_files)
@@ -1123,9 +1123,8 @@ def show_auto_account_reset(path, settings):
         targets = ({name: path.parent / filename for name, filename in strategy_files(market).items()
                     if (path.parent / filename).is_file()} if all_strategies else {strategy: path})
         st.caption(f"대상 {market} · " + ", ".join(AUTO_STRATEGIES[name] for name in targets))
-        job = read_cloud_comparison(path.parent / "paper.sqlite3")
-        if (job and job.report is None and job.market == market
-                and (job.strategies is None or targets.keys() & set(job.strategies))):
+        job = read_active_comparisons(path.parent / "paper.sqlite3").get(market)
+        if job and (job.strategies is None or targets.keys() & set(job.strategies)):
             st.info("대상 전략의 예약이 완료된 뒤 초기화할 수 있습니다. 지금 초기화하려면 먼저 예약을 종료하세요.")
             return
         st.write(f"전략 계좌 {len(targets)}개의 가상 자금을 각각 1,000,000원으로 되돌리고 "
@@ -1526,21 +1525,13 @@ def show_comparison_reports(reports):
                            mime="text/html", on_click="ignore", key="comparison-report-download")
 
 
-def show_cloud_comparison(path, settings, local_report=None):
-    current_market = settings["market"]
-    st.subheader("자동매매 예약 및 수익률 보고서")
-    now = datetime.now(KST)
-    job = read_cloud_comparison(path)
-    pending = False
-    if job:
+def show_comparison_status(path, job, now):
+    with st.container(border=True, key=f"comparison-status:{job.market}"):
         deadline = datetime.fromisoformat(job.cutoff).astimezone(KST)
         st.caption(f"예약 종목 {job.market} · 종료 시각 {deadline:%Y-%m-%d %H:%M:%S} KST")
         if job.strategies:
             st.caption("예약 전략 · " + ", ".join(AUTO_STRATEGIES[strategy] for strategy in job.strategies))
-        if job.report:
-            st.success("비교 보고서가 준비됐습니다.")
-        elif now < deadline:
-            pending = True
+        if now < deadline:
             remaining = ceil((deadline - now).total_seconds())
             hours, seconds = divmod(remaining, 3600)
             minutes, seconds = divmod(seconds, 60)
@@ -1553,27 +1544,33 @@ def show_cloud_comparison(path, settings, local_report=None):
                     st.warning(f"클라우드 작업 확인 지연 · 마지막 확인 {last:%H:%M:%S} KST")
             else:
                 st.info("예약 완료 · 자동매매 작업 프로세스의 첫 확인을 기다리고 있습니다.")
-            if st.button("지금 예약 종료하고 보고서 받기", key="cloud-comparison-stop"):
+            if st.button("지금 예약 종료하고 보고서 받기", key=f"cloud-comparison-stop:{job.market}"):
                 finish_cloud_comparison(path, job, datetime.now(KST))
                 st.rerun(scope="app")
             st.caption("예약 종목의 자동매매를 종료하며, 기존 포지션은 유지합니다.")
         else:
-            pending = True
             if now - deadline < timedelta(minutes=3):
                 st.info("마감 시각에 도달했습니다. 작업이 보고서를 저장 중인지 확인하고 있습니다.")
             else:
                 st.warning("종료 시각이 지났습니다. 작업 프로세스가 다시 연결되면 보고서가 생성됩니다.")
 
-    reports = read_cloud_reports(path, job)
+
+def show_cloud_comparison(path, settings, local_report=None):
+    current_market = settings["market"]
+    st.subheader("자동매매 예약 및 수익률 보고서")
+    now = datetime.now(KST)
+    jobs = read_active_comparisons(path)
+    for job in sorted(jobs.values(), key=lambda item: datetime.fromisoformat(item.cutoff)):
+        show_comparison_status(path, job, now)
+
+    reports = read_cloud_reports(path)
+    if reports and not jobs:
+        st.success("비교 보고서가 준비됐습니다.")
     if local_report and not any((report.market, report.ended_at) == (local_report.market, local_report.ended_at)
                                 for report in reports):
         reports.append(local_report)
         reports.sort(key=lambda report: report.ended_at, reverse=True)
     show_comparison_reports(reports)
-
-    if pending:
-        st.button("자동매매 예약", key="cloud-comparison-reserve", disabled=True)
-        return
 
     try:
         names = load_krw_market_names()
@@ -1607,14 +1604,16 @@ def show_cloud_comparison(path, settings, local_report=None):
         st.warning("AI 에이전트를 예약하려면 서버에 OpenAI API 키를 설정해야 합니다.")
     if cutoff <= now:
         st.caption("현재 시각 이후로 종료 날짜와 시간을 선택하세요.")
+    if market in jobs:
+        st.caption("이 코인의 예약이 진행 중입니다. 다른 코인은 추가로 예약할 수 있습니다.")
     if st.button("자동매매 예약", key="cloud-comparison-reserve",
-                 disabled=not strategies or cutoff <= now or missing_key, type="primary"):
+                 disabled=market in jobs or not strategies or cutoff <= now or missing_key, type="primary"):
         started_at = datetime.now(KST)
         if cutoff <= started_at:
             st.warning("종료 시각이 지났습니다. 시간을 다시 선택하세요.")
             return
-        start_reserved_strategies(path, market, strategies, sizing, settings, started_at)
         schedule_cloud_comparison(path, cutoff, market, started_at=started_at, strategies=strategies)
+        start_reserved_strategies(path, market, strategies, sizing, settings, started_at)
         if market != current_market:
             st.session_state["next-market"] = market
         st.rerun(scope="app")
