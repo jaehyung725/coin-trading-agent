@@ -12,6 +12,7 @@ from uuid import UUID
 from agent import Candle, initialize_account
 from auto_runner import process_snapshot, set_auto_enabled, worker_online, write_heartbeat
 from cloud_comparison import read_cloud_comparison, schedule_cloud_comparison
+from scheduled_comparison import strategy_filename
 from supabase_accounts import SupabaseError, pack, unpack
 
 
@@ -131,6 +132,35 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((user_id, revision), (USER, 1))
         self.assertEqual(files[NAME], self.db_path.read_bytes())
         base.write_bytes(files[base.name])
-        _, _, report = read_cloud_comparison(base)
-        self.assertIn("SMA 20", report)
-        self.assertIn("+0.0000%", report)
+        job = read_cloud_comparison(base)
+        self.assertIn("SMA 20", job.report)
+        self.assertIn("+0.0000%", job.report)
+
+    def test_cloud_worker_runs_only_the_reserved_market(self):
+        base = self.root / "paper.sqlite3"
+        base.touch()
+        schedule_cloud_comparison(base, NOW, "KRW-ETH")
+        eth_name = strategy_filename("KRW-ETH", "sma20")
+        database = self.db_path.read_bytes()
+        row = self.row(files={base.name: base.read_bytes(), NAME: database, eth_name: database})
+        with patch("auto_runner.process_database") as process, patch("auto_runner.publish_account_snapshot") as publish:
+            process_snapshot(self.config, row, now=NOW - timedelta(minutes=1),
+                             candle_loader=self.loader, cloud_cutoff=NOW)
+            process.assert_called_once()
+            self.assertEqual(process.call_args.args[0].name, eth_name)
+            files = publish.call_args.args[3]
+            publish.reset_mock()
+            process_snapshot(self.config, self.row(files=files), now=NOW, candle_loader=self.loader, cloud_cutoff=NOW)
+        base.write_bytes(publish.call_args.args[3][base.name])
+        self.assertIn("# KRW-ETH 자동매매 전략 수익률 비교", read_cloud_comparison(base).report)
+
+    def test_legacy_cloud_comparison_keeps_its_market_and_can_be_replaced(self):
+        base = self.root / "paper.sqlite3"
+        with closing(sqlite3.connect(base)) as db, db:
+            db.execute("CREATE TABLE cloud_btc_comparison (id INTEGER PRIMARY KEY, cutoff TEXT, last_check TEXT, report TEXT)")
+            db.execute("INSERT INTO cloud_btc_comparison VALUES (1, ?, NULL, 'legacy report')", (NOW.isoformat(),))
+        self.assertEqual(read_cloud_comparison(base).market, "KRW-BTC")
+        self.assertEqual(read_cloud_comparison(base).report, "legacy report")
+        schedule_cloud_comparison(base, NOW + timedelta(days=1), "KRW-ETH")
+        self.assertEqual(read_cloud_comparison(base).market, "KRW-ETH")
+        self.assertIsNone(read_cloud_comparison(base).report)

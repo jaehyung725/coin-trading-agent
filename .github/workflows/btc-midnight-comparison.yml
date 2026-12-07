@@ -1,4 +1,4 @@
-name: Bitcoin midnight comparison
+name: Midnight strategy comparison
 
 on:
   workflow_dispatch:
@@ -7,7 +7,6 @@ on:
         description: "Cutoff timestamp, including timezone offset"
         required: true
         type: string
-        default: "2026-11-24T00:00:00+09:00"
 
 permissions:
   contents: read

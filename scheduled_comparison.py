@@ -18,11 +18,19 @@ from strategies import STRATEGY_VERSION
 KST = timezone(timedelta(hours=9))
 REPORT_DIR = Path(__file__).resolve().parent / ".cache" / "reports"
 JOB_FILE = REPORT_DIR / "btc-comparison-job.json"
-STRATEGY_FILES = {
-    name: "paper-auto-KRW-BTC.sqlite3" if name == "bollinger" and STRATEGY_VERSION == 1
-    else f"paper-auto-KRW-BTC-{name}-v{STRATEGY_VERSION}.sqlite3"
-    for name in AUTO_STRATEGIES
-}
+DEFAULT_MARKET = "KRW-BTC"
+
+
+def strategy_filename(market, strategy):
+    suffix = "" if strategy == "bollinger" and STRATEGY_VERSION == 1 else f"-{strategy}-v{STRATEGY_VERSION}"
+    return f"paper-auto-{market}{suffix}.sqlite3"
+
+
+def strategy_files(market):
+    return {name: strategy_filename(market, name) for name in AUTO_STRATEGIES}
+
+
+STRATEGY_FILES = strategy_files(DEFAULT_MARKET)
 
 
 def atomic_write(path, contents):
@@ -31,9 +39,9 @@ def atomic_write(path, contents):
     Path(temporary.name).replace(path)
 
 
-def activation_times(directory):
+def activation_times(directory, market=DEFAULT_MARKET):
     result = {}
-    for name, filename in STRATEGY_FILES.items():
+    for name, filename in strategy_files(market).items():
         path = directory / filename
         try:
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -97,13 +105,13 @@ def account_at(path, anchors, today, cutoff):
     }
 
 
-def render_comparison(rows, start, cutoff):
+def render_comparison(rows, start, cutoff, market=DEFAULT_MARKET):
     marks = [row["mark"] for row in rows.values() if row["mark"]]
     mark_time, price = max(marks, default=(None, None))
     if mark_time and cutoff - datetime.fromisoformat(mark_time) > timedelta(minutes=3):
         price = None
     lines = [
-        "# 비트코인 자동매매 전략 수익률 비교", "",
+        f"# {market} 자동매매 전략 수익률 비교", "",
         f"- 집계 구간 {start:%Y-%m-%d %H:%M} ~ {cutoff:%Y-%m-%d %H:%M} KST",
         f"- 공통 평가 시세 {price:,.2f}원 · {datetime.fromisoformat(mark_time).astimezone(KST):%H:%M:%S} KST"
         if price else "- 공통 평가 시세 미집계 · 마감 직전의 시세 기록 없음",

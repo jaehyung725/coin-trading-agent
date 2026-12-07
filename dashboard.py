@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from html import escape
+from math import ceil
 from tempfile import mkstemp
 import os
 from pathlib import Path
@@ -32,7 +33,7 @@ from price_colors import NEGATIVE, NEUTRAL, POSITIVE, direction_color
 from auto_report import build_auto_report, interpret_report, report_markdown, report_metrics
 from cloud_comparison import read_cloud_comparison, schedule_cloud_comparison
 from operation_logs import operation_logger
-from scheduled_comparison import JOB_FILE, activation_times, collect_report
+from scheduled_comparison import JOB_FILE, activation_times, collect_report, strategy_filename, strategy_files
 from supabase_accounts import (SupabaseError, account_changes, account_directory, current_login,
                                load_config, navigate, restore_browser_login, show_account_controls,
                                show_account_settings, show_auth_page, show_member_management, show_storage_error)
@@ -1077,7 +1078,7 @@ def show_auto_schedule(path, settings, existing):
     else:
         sizing = auto_sizing_controls(path, settings, enabled)
     st.caption("배율과 사용 비율은 새 포지션에 적용됩니다. 자동매매를 종료하면 기존 포지션은 유지됩니다.")
-    online = worker_online() or (settings["market"] == "KRW-BTC" and st.session_state.get("cloud-btc-worker-online"))
+    online = worker_online() or settings["market"] == st.session_state.get("cloud-comparison-online-market")
     if enabled and online:
         st.caption("자동 모의매매 진행 중 · 마감 1분봉마다 신호를 확인합니다.")
     elif enabled:
@@ -1113,8 +1114,7 @@ def show_auto_account(manual_path, settings):
         st.session_state["auto-strategy"] = st.session_state.get("selected-auto-strategy", "bollinger")
     strategy = st.selectbox("자동매매 전략 선택", strategies, format_func=AUTO_STRATEGIES.__getitem__, key="auto-strategy")
     st.session_state["selected-auto-strategy"] = strategy
-    suffix = "" if strategy == "bollinger" and STRATEGY_VERSION == 1 else f"-{strategy}-v{STRATEGY_VERSION}"
-    path = manual_path.parent / f"paper-auto-{market}{suffix}.sqlite3"
+    path = manual_path.parent / strategy_filename(market, strategy)
     st.caption("종목과 전략별로 잔고와 포지션을 따로 저장합니다.")
     existing = path.exists()
     auto_settings = {"market": market, "minutes": 60, "cash": 1_000_000, "allocation": 0.05,
@@ -1303,27 +1303,62 @@ def show_scheduled_comparison(directory):
 
 
 def show_cloud_comparison(path):
+    st.subheader("자동매매 전략 자정 비교")
     now = datetime.now(KST)
     cutoff = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     job = read_cloud_comparison(path)
-    st.session_state["cloud-btc-worker-online"] = False
+    st.session_state["cloud-comparison-online-market"] = None
+    pending = False
     if job:
-        deadline, checked, report = job
-        deadline = datetime.fromisoformat(deadline).astimezone(KST)
-        if report:
+        deadline = datetime.fromisoformat(job.cutoff).astimezone(KST)
+        st.caption(f"예약 종목 {job.market} · 마감 {deadline:%Y-%m-%d %H:%M} KST")
+        if job.report:
             date = deadline.date() - timedelta(days=1)
-            st.download_button("클라우드 비트코인 비교 보고서 다운로드", report,
-                               file_name=f"btc-comparison-{date}.md", mime="text/markdown", on_click="ignore")
-        elif checked:
-            last = datetime.fromisoformat(checked).astimezone(KST)
-            st.session_state["cloud-btc-worker-online"] = now < deadline and timedelta(0) <= now - last <= timedelta(minutes=3)
-            st.caption(f"클라우드 비교 마감 {deadline:%m-%d %H:%M} KST · 마지막 확인 {last:%H:%M:%S} KST")
+            st.success("비교 보고서가 준비됐습니다.")
+            st.download_button("클라우드 전략 비교 보고서 다운로드", job.report,
+                               file_name=f"{job.market.lower()}-comparison-{date}.md",
+                               mime="text/markdown", on_click="ignore")
+        elif now < deadline:
+            pending = True
+            remaining = ceil((deadline - now).total_seconds())
+            hours, seconds = divmod(remaining, 3600)
+            minutes, seconds = divmod(seconds, 60)
+            st.metric("마감까지 남은 시간", f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+            if job.last_check:
+                last = datetime.fromisoformat(job.last_check).astimezone(KST)
+                if timedelta(0) <= now - last <= timedelta(minutes=3):
+                    st.session_state["cloud-comparison-online-market"] = job.market
+                    st.success(f"클라우드 작업 진행 중 · 마지막 확인 {last:%H:%M:%S} KST")
+                else:
+                    st.warning(f"클라우드 작업 확인 지연 · 마지막 확인 {last:%H:%M:%S} KST")
+            else:
+                st.info("예약 완료 · GitHub Actions에서 Midnight strategy comparison을 실행해 주세요.")
+                st.code(deadline.isoformat(), language=None)
         else:
-            st.caption(f"클라우드 비교 예약 · 마감 {deadline:%m-%d %H:%M} KST · GitHub Actions 작업 대기")
-        if deadline > now or (not report and now - deadline < timedelta(minutes=5)):
-            return
-    if st.button("비트코인 자정 비교 예약", key="cloud-btc-comparison"):
-        schedule_cloud_comparison(path, cutoff)
+            pending = now - deadline < timedelta(minutes=5)
+            if pending:
+                st.info("마감 시각에 도달했습니다. 작업이 보고서를 저장 중인지 확인하고 있습니다.")
+            else:
+                st.warning("마감 후 보고서가 저장되지 않았습니다. GitHub Actions 실행 기록을 확인해 주세요.")
+
+    if pending:
+        st.button("자정 비교 예약", key="cloud-comparison-reserve", disabled=True)
+        return
+
+    markets = set()
+    for database in path.parent.glob("paper-auto-*.sqlite3"):
+        match = re.fullmatch(r"paper-auto-(KRW-[A-Z0-9]+)(?:-.*)?\.sqlite3", database.name)
+        if not match or database.name not in strategy_files(match[1]).values():
+            continue
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            if auto_enabled(db):
+                markets.add(match[1])
+    if not markets:
+        st.caption("비교할 종목에서 자동 모의매매를 시작하면 여기에 표시됩니다.")
+    market = st.selectbox("비교할 코인", sorted(markets), key="cloud-comparison-market", disabled=not markets)
+    st.caption(f"다음 마감 {cutoff:%Y-%m-%d %H:%M} KST · 선택 종목에서 켜 둔 전략을 실행합니다.")
+    if st.button("자정 비교 예약", key="cloud-comparison-reserve", disabled=market is None):
+        schedule_cloud_comparison(path, cutoff, market)
         st.rerun(scope="app")
 
 

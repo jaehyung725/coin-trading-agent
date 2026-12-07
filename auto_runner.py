@@ -22,7 +22,7 @@ from cloud_comparison import build_cloud_comparison, read_cloud_comparison, upda
 from llm_strategy import AUTO_STRATEGIES, LLM_STRATEGY
 from operation_logs import operation_logger
 from rapid_paper import rapid_tick
-from scheduled_comparison import STRATEGY_FILES
+from scheduled_comparison import strategy_files
 from strategies import STRATEGY_VERSION
 from supabase_accounts import (SupabaseError, load_config, publish_account_snapshot,
                                snapshot_rows, unpack)
@@ -131,10 +131,11 @@ def process_snapshot(config, row, *, now, candle_loader, cloud_cutoff=None):
             base = root / "paper.sqlite3"
             base.write_bytes(files[base.name])
             cloud_state = read_cloud_comparison(base)
-            if (not cloud_state or cloud_state[2] is not None
-                    or datetime.fromisoformat(cloud_state[0]) != cloud_cutoff):
+            if (not cloud_state or cloud_state.report is not None
+                    or datetime.fromisoformat(cloud_state.cutoff) != cloud_cutoff):
                 return
-            auto_names = [name for name in auto_names if name in STRATEGY_FILES.values()]
+            comparison_files = strategy_files(cloud_state.market).values()
+            auto_names = [name for name in auto_names if name in comparison_files]
         for name in auto_names:
             path = root / name
             path.write_bytes(files[name])
@@ -150,10 +151,10 @@ def process_snapshot(config, row, *, now, candle_loader, cloud_cutoff=None):
                 updated[name] = data
         if cloud_state:
             if now >= cloud_cutoff:
-                report = build_cloud_comparison(root, cloud_cutoff)
+                report = build_cloud_comparison(root, cloud_cutoff, cloud_state.market)
                 update_cloud_comparison(base, now, report)
                 updated[base.name] = base.read_bytes()
-            elif not cloud_state[1] or now - datetime.fromisoformat(cloud_state[1]) >= timedelta(minutes=1):
+            elif not cloud_state.last_check or now - datetime.fromisoformat(cloud_state.last_check) >= timedelta(minutes=1):
                 update_cloud_comparison(base, now)
                 updated[base.name] = base.read_bytes()
     if updated:
