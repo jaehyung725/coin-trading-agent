@@ -1645,7 +1645,7 @@ def show_portfolio(directory, path, account, settings, rows, adjustments, wallet
     return totals["cash"] if not unavailable else None
 
 
-@st.fragment(run_every="1s")
+@st.fragment(run_every="5s")
 def show_account(path, config, *, guest, mode):
     try:
         if guest:
