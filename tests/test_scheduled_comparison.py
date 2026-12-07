@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from agent import initialize_account
-from scheduled_comparison import STRATEGY_FILES, collect_report
+from scheduled_comparison import STRATEGY_FILES, collect_report, comparison_table
 
 
 class ComparisonTests(unittest.TestCase):
@@ -47,3 +47,7 @@ class ComparisonTests(unittest.TestCase):
             self.assertIn("+1.0000%", report)
             self.assertIn("1 / 0", report)
             self.assertNotIn("롱 종료", report)
+            summary = comparison_table(report, "| 전략 | 평가액 |")
+            fills = comparison_table(report, "| 시각 (KST) | 전략 | 체결 |")
+            self.assertEqual(summary[0][2:4], ["+10.00원", "+1.0000%"])
+            self.assertEqual(fills[0][2:], ["롱 진입", "100.00원", "—"])

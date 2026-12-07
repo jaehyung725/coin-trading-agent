@@ -33,6 +33,24 @@ def strategy_files(market):
 STRATEGY_FILES = strategy_files(DEFAULT_MARKET)
 
 
+def comparison_day(cutoff):
+    return (cutoff.astimezone(KST) - timedelta(microseconds=1)).date()
+
+
+def comparison_table(report, heading):
+    lines = iter(report.splitlines())
+    header = next((line for line in lines if line.startswith(heading)), None)
+    if header is None:
+        return []
+    next(lines, None)
+    rows = []
+    for line in lines:
+        if not line.startswith("|"):
+            break
+        rows.append([cell.strip() for cell in line.strip("|").split("|")])
+    return rows
+
+
 def atomic_write(path, contents):
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
         temporary.write(contents)
@@ -105,7 +123,7 @@ def account_at(path, anchors, today, cutoff):
     }
 
 
-def render_comparison(rows, start, cutoff, market=DEFAULT_MARKET):
+def render_comparison(rows, start, cutoff, market=DEFAULT_MARKET, *, strategies=None):
     marks = [row["mark"] for row in rows.values() if row["mark"]]
     mark_time, price = max(marks, default=(None, None))
     if mark_time and cutoff - datetime.fromisoformat(mark_time) > timedelta(minutes=3):
@@ -115,13 +133,15 @@ def render_comparison(rows, start, cutoff, market=DEFAULT_MARKET):
         f"- 집계 구간 {start:%Y-%m-%d %H:%M} ~ {cutoff:%Y-%m-%d %H:%M} KST",
         f"- 공통 평가 시세 {price:,.2f}원 · {datetime.fromisoformat(mark_time).astimezone(KST):%H:%M:%S} KST"
         if price else "- 공통 평가 시세 미집계 · 마감 직전의 시세 기록 없음",
-        "- 평가액과 수익률은 전략별 초기 자금 대비 누적 기준입니다. 진입·종료·판단 횟수는 위 구간 기준입니다.",
+        "- 평가액과 수익률은 전략별 초기 자금 대비 누적 기준입니다. 진입·종료·판단 횟수와 체결 기록은 위 구간 기준입니다.",
         "- 열린 포지션은 공통 시세로 평가하며 수수료와 슬리피지를 반영합니다.", "",
         "| 전략 | 평가액 | 순손익 | 수익률 | 진입 / 종료 | 판단 | 마지막 기록 (KST) |",
         "|---|---:|---:|---:|---:|---:|---|",
     ]
     ranked = []
     for strategy, name in AUTO_STRATEGIES.items():
+        if strategies is not None and strategy not in strategies:
+            continue
         row = rows.get(strategy)
         if not row:
             lines.append(f"| {name} | 미집계 | 미집계 | 미집계 | — | — | 계좌 기록 없음 |")
@@ -148,10 +168,10 @@ def render_comparison(rows, start, cutoff, market=DEFAULT_MARKET):
     entries = [(timestamp, AUTO_STRATEGIES[key], kind, price, pnl)
                for key, row in rows.items() for timestamp, kind, price, pnl in row["fills"]]
     if entries:
-        lines += ["", "## 당일 체결 기록", "", "| 시각 (KST) | 전략 | 체결 | 체결가 | 실현 손익 |",
+        lines += ["", "## 체결 기록", "", "| 시각 (KST) | 전략 | 체결 | 체결가 | 실현 손익 |",
                   "|---|---|---|---:|---:|"]
         for timestamp, name, kind, price, pnl in sorted(entries):
-            when = datetime.fromisoformat(timestamp).astimezone(KST).strftime("%H:%M:%S")
+            when = datetime.fromisoformat(timestamp).astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
             amount = f"{pnl:+,.2f}원" if pnl is not None else "—"
             lines.append(f"| {when} | {name} | {kind} | {price:,.2f}원 | {amount} |")
     return "\n".join(lines) + "\n"

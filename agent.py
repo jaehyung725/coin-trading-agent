@@ -17,7 +17,7 @@ from urllib.request import urlopen
 
 from strategies import STRATEGIES, STRATEGY_VERSION, WARMUP, indicator_signal
 
-from leveraged_paper import (attach_portfolio_accounts, ensure_trade_source, merge_legacy_cash,
+from leveraged_paper import (Position, attach_portfolio_accounts, ensure_trade_source, merge_legacy_cash,
                              read_portfolio_balances, record_cash_adjustment)
 
 
@@ -202,26 +202,62 @@ def demo(minutes=15):
             for i, price in enumerate(prices)]
 
 
-def replay(candles, args):
+def replay(candles, args, *, leverage=None):
     """Evaluate completed signal candles and simulate fills at the next candle's open."""
     window = history_size(args)
     if len(candles) < window + 1:
         raise ValueError(f"Need at least {window + 1} candles")
     account = Account(args.cash)
+    position = None
     events = []
     for index in range(window, len(candles)):
         candle = candles[index]
         history = candles[index - window:index]
+        timing = {"time": candle.start.isoformat(), "candle": history[-1].start.isoformat()}
+        if position is not None and position.is_liquidated(candle.opening):
+            events.append(dict(**timing, **replay_liquidation(account, position, candle.opening)))
+            position = None
+            continue
         if not contiguous(candles[index - window:index + 1], args.minutes):
             side, details = "SKIP", {"reason": "봉 사이에 시세 데이터가 누락되었습니다."}
         else:
             side, details = decision(history, account, args)
-            if side:
+            if side and leverage is None:
                 details.update(execution_details(account, side, candle.opening, args))
                 account.fill(side, candle.opening, args)
-        events.append(dict(time=candle.start.isoformat(), candle=history[-1].start.isoformat(),
-                           side=side or "HOLD", **details))
-    return events, account.summary(candles[-1].closing, args.cash)
+            elif side == "BUY":
+                budget = account.cash * args.allocation
+                margin = budget / (1 + leverage * args.fee)
+                position = Position.at_market("long", candle.opening, margin, leverage, args.fee, args.slippage)
+                account.cash = max(0.0, account.cash - margin - position.entry_fee)
+                account.units = position.quantity
+                account.trades += 1
+                side = "롱 진입"
+                details.update(quantity=position.quantity, price=position.entry, fee=position.entry_fee)
+            elif side == "SELL" and position is not None:
+                price = position.exit_price(candle.opening)
+                details.update(quantity=position.quantity, price=price, fee=position.quantity * price * position.fee)
+                account.cash += position.release(candle.opening)
+                account.units = 0.0
+                account.trades += 1
+                position = None
+                side = "롱 종료"
+        events.append(dict(**timing, side=side or "HOLD", **details))
+        if position is not None and position.is_liquidated(candle.low or min(candle.opening, candle.closing)):
+            events.append(dict(**timing, **replay_liquidation(account, position, position.liquidation_price)))
+            position = None
+    summary = account.summary(candles[-1].closing, args.cash)
+    if position is not None:
+        equity = account.cash + position.release(candles[-1].closing)
+        summary.update(equity=round(equity, 2), return_pct=round(100 * (equity / args.cash - 1), 4))
+    return events, summary
+
+
+def replay_liquidation(account, position, mark):
+    account.units = 0.0
+    account.trades += 1
+    return dict(side="강제청산", reason="모의 청산가에 도달했습니다.",
+                quantity=position.quantity, price=position.exit_price(mark), fee=0.0)
 
 
 def backtest(candles, args):

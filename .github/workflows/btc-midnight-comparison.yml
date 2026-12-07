@@ -1,4 +1,4 @@
-name: Midnight strategy comparison
+name: Scheduled strategy comparison
 
 on:
   workflow_dispatch:

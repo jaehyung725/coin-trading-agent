@@ -79,3 +79,23 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual([side for side, _ in logs], ["SKIP", "SKIP"])
             self.assertTrue(all(reason for _, reason in logs))
             self.assertEqual(db.execute("SELECT count(*) FROM fills").fetchone()[0], 0)
+
+    def test_replay_uses_selected_budget_and_leverage(self):
+        args = settings("sma20")
+        args.fee = args.slippage = 0
+        data = candles([100] * 20 + [90, 110])
+        data.append(Candle(START + timedelta(hours=22), 100, 105, high=105, low=99))
+        args.allocation = 0.20
+        spot, summary = replay(data, args)
+        self.assertEqual(spot[-1]["quantity"], 200)
+        self.assertEqual(summary["return_pct"], 1.0)
+        args.allocation = 0.40
+        leveraged, summary = replay(data, args, leverage=10)
+        self.assertEqual(leveraged[-1]["side"], "롱 진입")
+        self.assertEqual(leveraged[-1]["quantity"], 4_000)
+        self.assertEqual(summary["cash"], 60_000)
+        self.assertEqual(summary["return_pct"], 20.0)
+        data[-1] = Candle(data[-1].start, 100, 105, high=105, low=89)
+        leveraged, summary = replay(data, args, leverage=10)
+        self.assertEqual(leveraged[-1]["side"], "강제청산")
+        self.assertEqual(summary["return_pct"], -40.0)

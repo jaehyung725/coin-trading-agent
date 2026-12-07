@@ -10,8 +10,8 @@ from urllib.error import URLError
 from uuid import UUID
 
 from agent import Candle, initialize_account
-from auto_runner import process_snapshot, set_auto_enabled, worker_online, write_heartbeat
-from cloud_comparison import read_cloud_comparison, schedule_cloud_comparison
+from auto_runner import auto_enabled, finish_cloud_comparison, process_snapshot, set_auto_enabled, worker_online, write_heartbeat
+from cloud_comparison import read_cloud_comparison, read_cloud_reports, schedule_cloud_comparison, update_cloud_comparison
 from scheduled_comparison import strategy_filename
 from supabase_accounts import SupabaseError, pack, unpack
 
@@ -27,7 +27,12 @@ class RunnerTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.db_path = self.root / NAME
-        self.manual = b"manual account retained byte for byte"
+        manual_path = self.root / "paper.sqlite3"
+        with closing(sqlite3.connect(manual_path)) as db, db:
+            initialize_account(db, {"cash": 1000}, 1000)
+        schedule_cloud_comparison(manual_path, NOW + timedelta(days=1), strategies=("sma20",))
+        update_cloud_comparison(manual_path, NOW)
+        self.manual = manual_path.read_bytes()
         with closing(sqlite3.connect(self.db_path)) as db, db:
             initialize_account(db, {
                 "market": "KRW-BTC", "strategy": "sma20", "strategy_version": 1,
@@ -78,6 +83,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.loader.call_count, 1)
         self.assertEqual(unpack(new["snapshot"])[NAME], self.db_path.read_bytes())
 
+    def test_worker_ignores_enabled_strategy_without_a_reservation(self):
+        base = self.root / "no-reservation.sqlite3"
+        base.touch()
+        row = self.row(files={"paper.sqlite3": base.read_bytes(), NAME: self.db_path.read_bytes()})
+        with patch("auto_runner.publish_account_snapshot") as publish:
+            self.sweep(row)
+        self.loader.assert_not_called()
+        publish.assert_not_called()
+
     def test_background_entries_use_saved_leverage_and_include_fee_in_budget(self):
         with closing(sqlite3.connect(self.db_path)) as db, db:
             settings = json.loads(db.execute("SELECT settings FROM account WHERE id=1").fetchone()[0])
@@ -125,24 +139,29 @@ class RunnerTests(unittest.TestCase):
             db.execute("INSERT INTO auto_run_log(time, side) VALUES (?, '활성화')", ((NOW - timedelta(hours=1)).isoformat(),))
         row = self.row(files={base.name: base.read_bytes(), NAME: self.db_path.read_bytes()})
         with patch("auto_runner.publish_account_snapshot") as publish:
-            process_snapshot(self.config, row, now=NOW, candle_loader=self.loader, cloud_cutoff=NOW)
+            process_snapshot(self.config, row, now=NOW, candle_loader=self.loader)
             publish.assert_called_once()
             _, user_id, revision, files = publish.call_args.args
         self.loader.assert_not_called()
         self.assertEqual((user_id, revision), (USER, 1))
-        self.assertEqual(files[NAME], self.db_path.read_bytes())
+        self.db_path.write_bytes(files[NAME])
+        with closing(sqlite3.connect(self.db_path)) as db:
+            self.assertFalse(auto_enabled(db))
         base.write_bytes(files[base.name])
         job = read_cloud_comparison(base)
         self.assertIn("SMA 20", job.report)
         self.assertIn("+0.0000%", job.report)
+        self.assertIn("2026-01-02 00:00 ~ 2026-01-02 19:00 KST", job.report)
 
     def test_cloud_worker_runs_only_the_reserved_market(self):
         base = self.root / "paper.sqlite3"
         base.touch()
-        schedule_cloud_comparison(base, NOW, "KRW-ETH")
+        schedule_cloud_comparison(base, NOW, "KRW-ETH", strategies=("sma20",))
         eth_name = strategy_filename("KRW-ETH", "sma20")
         database = self.db_path.read_bytes()
-        row = self.row(files={base.name: base.read_bytes(), NAME: database, eth_name: database})
+        other_strategy = strategy_filename("KRW-ETH", "bollinger")
+        row = self.row(files={base.name: base.read_bytes(), NAME: database, eth_name: database,
+                              other_strategy: database})
         with patch("auto_runner.process_database") as process, patch("auto_runner.publish_account_snapshot") as publish:
             process_snapshot(self.config, row, now=NOW - timedelta(minutes=1),
                              candle_loader=self.loader, cloud_cutoff=NOW)
@@ -152,15 +171,68 @@ class RunnerTests(unittest.TestCase):
             publish.reset_mock()
             process_snapshot(self.config, self.row(files=files), now=NOW, candle_loader=self.loader, cloud_cutoff=NOW)
         base.write_bytes(publish.call_args.args[3][base.name])
-        self.assertIn("# KRW-ETH 자동매매 전략 수익률 비교", read_cloud_comparison(base).report)
+        report = read_cloud_comparison(base).report
+        self.assertIn("# KRW-ETH 자동매매 전략 수익률 비교", report)
+        self.assertNotIn("볼린저", report)
 
     def test_legacy_cloud_comparison_keeps_its_market_and_can_be_replaced(self):
-        base = self.root / "paper.sqlite3"
+        base = self.root / "legacy.sqlite3"
         with closing(sqlite3.connect(base)) as db, db:
             db.execute("CREATE TABLE cloud_btc_comparison (id INTEGER PRIMARY KEY, cutoff TEXT, last_check TEXT, report TEXT)")
             db.execute("INSERT INTO cloud_btc_comparison VALUES (1, ?, NULL, 'legacy report')", (NOW.isoformat(),))
         self.assertEqual(read_cloud_comparison(base).market, "KRW-BTC")
         self.assertEqual(read_cloud_comparison(base).report, "legacy report")
         schedule_cloud_comparison(base, NOW + timedelta(days=1), "KRW-ETH")
-        self.assertEqual(read_cloud_comparison(base).market, "KRW-ETH")
-        self.assertIsNone(read_cloud_comparison(base).report)
+        job = read_cloud_comparison(base)
+        self.assertEqual(job.market, "KRW-ETH")
+        self.assertIsNone(job.report)
+        self.assertEqual([report.report for report in read_cloud_reports(base, job)], ["legacy report"])
+        update_cloud_comparison(base, NOW + timedelta(days=1), "ETH report")
+        reports = read_cloud_reports(base, read_cloud_comparison(base))
+        self.assertEqual({entry.market: entry.report for entry in reports},
+                         {"KRW-BTC": "legacy report", "KRW-ETH": "ETH report"})
+
+    def test_archive_keeps_every_completion_for_the_same_market(self):
+        base = self.root / "paper.sqlite3"
+        base.touch()
+        for day in range(5):
+            cutoff = NOW + timedelta(days=day)
+            schedule_cloud_comparison(base, cutoff, started_at=cutoff - timedelta(hours=12))
+            update_cloud_comparison(base, cutoff, f"Report {day}")
+
+        cutoff = NOW + timedelta(days=4, hours=2)
+        early = cutoff - timedelta(minutes=5)
+        schedule_cloud_comparison(base, cutoff, started_at=cutoff - timedelta(hours=1))
+        update_cloud_comparison(base, early, "Early report", cutoff=early, ended_early=True)
+        update_cloud_comparison(base, cutoff, "Retry report", cutoff=cutoff)
+
+        reports = read_cloud_reports(base, read_cloud_comparison(base))
+        self.assertEqual([entry.report for entry in reports],
+                         ["Early report", "Report 4", "Report 3", "Report 2", "Report 1", "Report 0"])
+        self.assertEqual(reports[0].status, "중간 종료")
+        self.assertEqual(reports[1].status, "정상 완료")
+        self.assertEqual(datetime.fromisoformat(reports[0].cutoff), early)
+
+    def test_early_finish_only_stops_reserved_market_and_uses_reservation_window(self):
+        base = self.root / "paper.sqlite3"
+        base.touch()
+        start = NOW - timedelta(minutes=30)
+        schedule_cloud_comparison(base, NOW + timedelta(hours=2), started_at=start)
+        eth = self.root / strategy_filename("KRW-ETH", "sma20")
+        eth.write_bytes(self.db_path.read_bytes())
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("CREATE TABLE auto_run_log (id INTEGER PRIMARY KEY, time TEXT, side TEXT)")
+            db.executemany("INSERT INTO auto_run_log(time, side) VALUES (?, ?)", [
+                ((start - timedelta(hours=1)).isoformat(), "활성화"),
+                ((start - timedelta(minutes=1)).isoformat(), "HOLD"),
+                ((NOW - timedelta(minutes=1)).isoformat(), "HOLD"),
+                ((NOW + timedelta(minutes=1)).isoformat(), "HOLD"),
+            ])
+        finish_cloud_comparison(base, read_cloud_comparison(base), NOW)
+        job = read_cloud_comparison(base)
+        self.assertEqual(job.cutoff, NOW.isoformat())
+        self.assertIn("2026-01-02 18:30 ~ 2026-01-02 19:00 KST", job.report)
+        self.assertIn("| 0 / 0 | 1 |", job.report)
+        with closing(sqlite3.connect(self.db_path)) as db, closing(sqlite3.connect(eth)) as other:
+            self.assertFalse(auto_enabled(db))
+            self.assertTrue(auto_enabled(other))

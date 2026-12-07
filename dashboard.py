@@ -9,7 +9,7 @@ from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 from html import escape
 from math import ceil
-from tempfile import mkstemp
+from tempfile import TemporaryDirectory, mkstemp
 import os
 from pathlib import Path
 from time import monotonic
@@ -25,22 +25,22 @@ from leveraged_paper import Position, manual_account_paths, merge_legacy_cash, p
 from amount_input import amount_input
 from market_grid import render_market_grid
 from theme_picker import render_theme_picker
-from auto_runner import auto_enabled, set_auto_enabled, worker_online
+from auto_runner import finish_cloud_comparison, set_auto_enabled
 from llm_strategy import AUTO_STRATEGIES, LLM_STRATEGY, openai_settings
-from rapid_paper import activate_rapid_strategy, DEFAULT_LEVERAGE, LEGACY_ENTRY_PERCENT
+from rapid_paper import activate_rapid_strategy, DEFAULT_LEVERAGE
 from strategies import ENTRY_PERCENTAGES, LEVERAGE_LEVELS, STRATEGIES, STRATEGY_VERSION, indicator_series
 from price_colors import NEGATIVE, NEUTRAL, POSITIVE, direction_color
-from auto_report import build_auto_report, interpret_report, report_markdown, report_metrics
-from cloud_comparison import read_cloud_comparison, schedule_cloud_comparison
+from auto_report import auto_reports_html, build_auto_report, interpret_report, report_breakdown, report_metrics
+from cloud_comparison import ComparisonReport, read_cloud_comparison, read_cloud_reports, schedule_cloud_comparison
 from operation_logs import operation_logger
-from scheduled_comparison import JOB_FILE, activation_times, collect_report, strategy_filename, strategy_files
+from scheduled_comparison import (DEFAULT_MARKET, JOB_FILE, activation_times, collect_report, comparison_day,
+                                  comparison_table, strategy_filename, strategy_files)
 from supabase_accounts import (SupabaseError, account_changes, account_directory, current_login,
                                load_config, navigate, restore_browser_login, show_account_controls,
                                show_account_settings, show_auth_page, show_member_management, show_storage_error)
 
 from agent import (Account, adjust_portfolio_cash,
-                   initialize_account, manual_fill, paper_limit_orders, recent_candles, record_hourly_return, replay,
-                   save_auto_decision)
+                   initialize_account, manual_fill, paper_limit_orders, recent_candles, record_hourly_return, replay)
 
 KST = timezone(timedelta(hours=9))
 CHART_REFRESH_SECONDS = 15
@@ -991,33 +991,42 @@ def auto_log_table(events):
     st.dataframe(rows, hide_index=True)
 
 
-def show_auto_backtest(args):
+def show_auto_backtest(args, sizing):
     key = f"auto-backtest:{args.market}:{args.strategy}:v{args.strategy_version}"
+    leverage = sizing["rapid_leverage"]
+    entry_percent = sizing["rapid_entry_percent"]
+    if entry_percent not in ENTRY_PERCENTAGES:
+        entry_percent = ENTRY_PERCENTAGES[0]
+    args.allocation = entry_percent / 100
+    parameters = (leverage, args.allocation, args.cash, args.fee, args.slippage)
     with st.expander("과거 차트로 수익률 계산해 보기"):
         st.caption("선택한 전략으로 과거에 거래했다면 수익률이 어땠을지 확인해 보세요. "
-                   "최근 마감된 1시간봉을 최대 200개 사용해 현물 거래를 가정하고, 수수료와 가격 차이를 반영합니다.")
+                   "최근 마감된 1시간봉을 최대 200개 사용하며, 수수료와 슬리피지를 반영합니다.")
+        mode = f"레버리지 {leverage}배 롱" if leverage is not None else "현물"
+        st.caption(f"검증 조건 · {mode} · 진입당 가용 현금 {entry_percent}%")
         if st.button("과거 시세로 검증하기", key=key):
             st.session_state.pop(key + ":result", None)
             boundary = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
             try:
                 candles = [candle for candle in recent_candles(args, boundary, count=200)
                            if candle.start + timedelta(hours=1) <= boundary]
-                st.session_state[key + ":result"] = replay(candles, args)
+                st.session_state[key + ":result"] = (parameters, replay(candles, args, leverage=leverage))
             except (URLError, TimeoutError, KeyError, TypeError):
                 st.warning("전략 검증에 사용할 과거 시세를 가져오지 못했습니다.")
             except ValueError:
                 st.warning("전략을 검증하기에 마감된 1시간봉이 부족합니다.")
         result = st.session_state.get(key + ":result")
-        if result:
-            events, summary = result
+        if result and result[0] == parameters:
+            events, summary = result[1]
             st.metric("최종 평가액", f"{summary['equity']:,.2f} KRW")
             st.metric("체결", f"{summary['fills']}건")
             value = summary["return_pct"]
             signed_metric("수익률", value, f"{value:+.4f}%")
             st.caption(f"총 체결 수수료 {sum(event.get('fee', 0) for event in events):,.2f} KRW")
             auto_log_table(list(reversed(events)))
-            buys = sum(event["side"] == "BUY" for event in events)
-            sells = sum(event["side"] == "SELL" for event in events)
+            buys = sum(event["side"] in ("BUY", "롱 진입") for event in events)
+            sells = sum(event["side"] in ("SELL", "롱 종료") for event in events)
+            liquidations = sum(event["side"] == "강제청산" for event in events)
             profit = summary["equity"] - args.cash
             if not buys:
                 evaluation = "이 구간에서는 매수 조건을 충족한 체결이 없어 초기 자금이 유지됐습니다."
@@ -1028,7 +1037,9 @@ def show_auto_backtest(args):
                 evaluation = (f"매수 {buys}건, 매도 {sells}건이 체결됐고 "
                               f"비용 반영 후 최종 평가액은 초기 자금보다 {abs(profit):,.2f}원 {change}.")
             if summary["units"] > 0:
-                evaluation += " 마지막까지 보유한 코인은 마지막 봉의 종가로 평가했습니다."
+                evaluation += " 남은 보유분은 마지막 봉의 종가로 평가했습니다."
+            if liquidations:
+                evaluation += f" 모의 강제청산 {liquidations}건이 발생했습니다."
             st.markdown("**결과 요약**")
             st.write(evaluation)
 
@@ -1045,107 +1056,44 @@ def initialize_auto_account(db, settings):
     return saved_settings
 
 
-def auto_sizing_controls(path, settings, enabled):
-    leverage = settings.get("rapid_leverage", DEFAULT_LEVERAGE)
-    levels = tuple(LEVERAGE_LEVELS)
-    default_level = next((name for name in levels if LEVERAGE_LEVELS[name] == leverage), levels[0])
-    level = st.select_slider("부자 되고 싶은 마음", options=levels, value=default_level,
-                            format_func=lambda name: f"{name} · {LEVERAGE_LEVELS[name]}배",
-                            key=f"auto-leverage:{path.name}", disabled=enabled)
-    saved_percent = settings.get("rapid_entry_percent", LEGACY_ENTRY_PERCENT)
-    entry_percent = saved_percent
-    if enabled and saved_percent == LEGACY_ENTRY_PERCENT:
-        st.caption("현재 가용 현금 사용 비율은 5%입니다. 자동매매를 종료한 뒤 새 비율로 시작할 수 있습니다.")
-    else:
-        entry_percent = st.select_slider(
-            "가용 현금 사용 비율", options=ENTRY_PERCENTAGES,
-            value=saved_percent if saved_percent in ENTRY_PERCENTAGES else ENTRY_PERCENTAGES[0],
-            format_func=lambda percent: f"{percent}%", key=f"auto-entry-percent:{path.name}", disabled=enabled,
-            help="새 포지션의 증거금과 진입 수수료에 사용할 가용 현금의 비율입니다.",
-        )
-    return {"rapid_leverage": LEVERAGE_LEVELS[level], "rapid_entry_percent": entry_percent}
+def strategy_settings(market, strategy, settings):
+    return {"market": market, "minutes": 60, "cash": 1_000_000, "allocation": 0.05,
+            "account_mode": "auto", "strategy": strategy, "strategy_version": STRATEGY_VERSION,
+            "period": 20, "deviations": 2, "fee": settings["fee"], "slippage": settings["slippage"]}
 
 
-def show_auto_schedule(path, settings, existing):
-    enabled = False
-    if existing:
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
-            enabled = auto_enabled(db)
-    llm = settings["strategy"] == LLM_STRATEGY
-    if llm:
-        sizing = {}
-        st.caption("LLM이 진입할 때마다 레버리지와 가용 현금 사용 비율을 결정합니다.")
-    else:
-        sizing = auto_sizing_controls(path, settings, enabled)
-    st.caption("배율과 사용 비율은 새 포지션에 적용됩니다. 자동매매를 종료하면 기존 포지션은 유지됩니다.")
-    online = worker_online() or settings["market"] == st.session_state.get("cloud-comparison-online-market")
-    if enabled and online:
-        st.caption("자동 모의매매 진행 중 · 마감 1분봉마다 신호를 확인합니다.")
-    elif enabled:
-        st.warning("자동 모의매매가 등록되었습니다. 별도 실행 프로그램이 시작되면 매매를 확인합니다.")
-    else:
-        st.caption("시작 후 새로 마감된 1분봉부터 신호를 확인합니다.")
-    label = "자동 모의매매 종료" if enabled else "자동 모의매매 시작"
-    missing_key = llm and not openai_settings()[0]
-    if missing_key:
-        st.warning("OpenAI API 키를 서버에 설정하면 LLM 분석을 사용할 수 있습니다.")
-    if st.button(label, key=f"auto-schedule:{path.name}", disabled=missing_key and not enabled,
-                 type="secondary" if enabled else "primary", width="stretch"):
+def show_backtest_settings(settings):
+    st.subheader("과거 수익률 분석")
+    if "backtest-strategy" not in st.session_state:
+        st.session_state["backtest-strategy"] = st.session_state.get("selected-backtest-strategy", "bollinger")
+    strategy = st.selectbox("매매 전략 선택", tuple(STRATEGIES), format_func=STRATEGIES.__getitem__,
+                            key="backtest-strategy")
+    st.session_state["selected-backtest-strategy"] = strategy
+    level = st.select_slider("레버리지", options=("현물", *LEVERAGE_LEVELS), value="현물",
+                            format_func=lambda name: f"{name} · {LEVERAGE_LEVELS[name]}배"
+                            if name in LEVERAGE_LEVELS else name, key="backtest-leverage")
+    entry_percent = st.select_slider("가용 현금 사용 비율", ENTRY_PERCENTAGES, value=ENTRY_PERCENTAGES[0],
+                                    format_func=lambda percent: f"{percent}%", key="backtest-cash-percent")
+    args = SimpleNamespace(ml_threshold=None, **strategy_settings(settings["market"], strategy, settings))
+    show_auto_backtest(args, {"rapid_leverage": LEVERAGE_LEVELS.get(level), "rapid_entry_percent": entry_percent})
+
+
+def start_reserved_strategies(base, market, strategies, sizing, settings, started_at):
+    for strategy in strategies:
+        path = base.parent / strategy_filename(market, strategy)
         with closing(sqlite3.connect(path)) as db:
-            saved = initialize_auto_account(db, settings)
+            saved = initialize_auto_account(db, strategy_settings(market, strategy, settings))
             with db:
-                set_auto_enabled(db, not enabled)
-                if not enabled:
-                    saved.update(rapid_profile=1, **sizing)
-                    db.execute("UPDATE account SET settings=? WHERE id=1", (json.dumps(saved),))
-                    activate_rapid_strategy(db, datetime.now(timezone.utc))
-                else:
-                    save_auto_decision(db, "종료", "자동매매를 종료했습니다. 기존 포지션은 유지합니다.")
-        operation_logger("dashboard").info("Automatic strategy %s market=%s strategy=%s",
-                                           "stopped" if enabled else "started", settings["market"], settings["strategy"])
-        st.rerun(scope="app")
+                saved["rapid_profile"] = 1
+                if strategy != LLM_STRATEGY:
+                    saved.update(sizing)
+                db.execute("UPDATE account SET settings=? WHERE id=1", (json.dumps(saved),))
+                set_auto_enabled(db, True)
+                activate_rapid_strategy(db, started_at.astimezone(timezone.utc))
 
 
-def show_auto_account(manual_path, settings):
-    market = settings["market"]
-    st.subheader("자동매매 설정")
-    strategies = tuple(AUTO_STRATEGIES)
-    if "auto-strategy" not in st.session_state:
-        st.session_state["auto-strategy"] = st.session_state.get("selected-auto-strategy", "bollinger")
-    strategy = st.selectbox("자동매매 전략 선택", strategies, format_func=AUTO_STRATEGIES.__getitem__, key="auto-strategy")
-    st.session_state["selected-auto-strategy"] = strategy
-    path = manual_path.parent / strategy_filename(market, strategy)
-    st.caption("종목과 전략별로 잔고와 포지션을 따로 저장합니다.")
-    existing = path.exists()
-    auto_settings = {"market": market, "minutes": 60, "cash": 1_000_000, "allocation": 0.05,
-                     "account_mode": "auto", "strategy": strategy, "strategy_version": STRATEGY_VERSION,
-                     "period": 20, "deviations": 2, "fee": settings["fee"], "slippage": settings["slippage"]}
-    if existing:
-        account, fills, adjustments = read_account(path)
-        auto_settings.update(json.loads(account["settings"]))
-    args = SimpleNamespace(**{"ml_threshold": None, **auto_settings})
-    show_auto_schedule(path, auto_settings, existing)
-    with st.expander("자동매매 기준"):
-        if strategy == LLM_STRATEGY:
-            st.write("5분마다 OpenAI에 마감 차트와 지표를 보내 판단합니다. 진입 배율은 2·5·10·20배, 가용 현금 사용 비율은 20·40·60·80·100% 중에서 선택합니다. 손절·익절·청산은 1분마다 확인합니다.")
-        else:
-            st.write("1시간봉으로 추세를 확인하고 마감된 1분봉으로 진입을 판단합니다. "
-                     "설정한 배율로 롱·숏 모의매매를 합니다. 진입 증거금과 수수료를 합쳐 선택한 비율만큼 가용 현금을 사용합니다.")
-    if strategy != LLM_STRATEGY:
-        show_auto_backtest(args)
-    return path, auto_settings
-
-
-def show_auto_performance(path, settings, latest_price, performance_panel):
-    market = settings["market"]
-    strategy = settings["strategy"]
-    if not path.exists():
-        performance_panel.info("이 전략을 처음 실행하면 가상 자금 1,000,000 KRW가 지급되고 성과가 표시됩니다.")
-        return [], None, []
+def auto_performance_data(path, settings, latest_price):
     account, fills, adjustments = read_account(path)
-    if account["last"] and not settings.get("rapid_profile"):
-        processed = local_time(account["last"]) - timedelta(hours=1)
-        performance_panel.caption(f"마지막 처리 봉 · {processed:%Y-%m-%d %H:%M} KST")
     rows = trade_rows(fills, settings["fee"])
     wallet = paper_leverage(path) if settings.get("rapid_profile") else None
     position = wallet[1] if wallet else None
@@ -1156,6 +1104,53 @@ def show_auto_performance(path, settings, latest_price, performance_panel):
     if position is not None and latest_price is not None:
         equity += position.release(latest_price)
     profit, return_pct = account_performance(equity, settings["cash"], funding) if equity is not None else (None, None)
+    executions = sorted(execution_events(path, settings["market"], fills, rows), reverse=True, key=lambda event: event[0])
+    return account, position, equity, profit, return_pct, realized, executions
+
+
+def show_auto_account_reset(path, settings):
+    market = settings["market"]
+    strategy = settings["strategy"]
+    confirmation_key = f"reset-auto-account-confirm:{path.name}"
+    if st.session_state.get("reset-auto-account-completed") == path.name:
+        st.session_state.pop("reset-auto-account-completed")
+        st.session_state.pop(confirmation_key, None)
+        st.toast("전략 계좌를 1,000,000원으로 초기화했습니다.")
+    with st.expander("전략 계좌 초기화"):
+        st.caption(f"대상 {market} · {AUTO_STRATEGIES[strategy]}")
+        job = read_cloud_comparison(path.parent / "paper.sqlite3")
+        if (job and job.report is None and job.market == market
+                and (job.strategies is None or strategy in job.strategies)):
+            st.info("이 전략의 예약이 완료된 뒤 초기화할 수 있습니다. 지금 초기화하려면 먼저 예약을 종료하세요.")
+            return
+        st.write("가상 자금을 1,000,000원으로 되돌리고 포지션, 체결·판단 기록, 누적 수익률을 지웁니다. "
+                 "완료된 예약 보고서는 보관됩니다.")
+        confirmed = st.checkbox("이 계좌의 초기화에 동의합니다.", key=confirmation_key)
+        if st.button("100만 원으로 초기화", key=f"reset-auto-account:{path.name}", disabled=not confirmed):
+            with TemporaryDirectory(dir=path.parent) as directory:
+                replacement = Path(directory) / path.name
+                with closing(sqlite3.connect(replacement)) as db, db:
+                    fresh = strategy_settings(market, strategy, settings)
+                    initialize_account(db, fresh, fresh["cash"])
+                replacement.replace(path)
+            st.session_state.pop("market-chart-snapshot", None)
+            st.session_state.pop("latest-auto-report", None)
+            st.session_state["reset-auto-account-completed"] = path.name
+            st.rerun(scope="app")
+
+
+def show_auto_performance(path, settings, latest_price, performance_panel):
+    market = settings["market"]
+    strategy = settings["strategy"]
+    if not path.exists():
+        performance_panel.info("이 전략을 처음 실행하면 가상 자금 1,000,000 KRW가 지급되고 성과가 표시됩니다.")
+        return [], None, []
+    account, position, equity, profit, return_pct, realized, executions = auto_performance_data(
+        path, settings, latest_price
+    )
+    if account["last"] and not settings.get("rapid_profile"):
+        processed = local_time(account["last"]) - timedelta(hours=1)
+        performance_panel.caption(f"마지막 처리 봉 · {processed:%Y-%m-%d %H:%M} KST")
     with performance_panel:
         st.caption(f"{market} · {AUTO_STRATEGIES[strategy]} · 최신 조회 시세 기준")
         equity_col, profit_col, return_col, realized_col = st.columns(4)
@@ -1188,12 +1183,13 @@ def show_auto_performance(path, settings, latest_price, performance_panel):
             status = {**SIDE_LABELS, "HOLD": "대기", "SKIP": "건너뜀"}.get(side, side)
             st.write(f"마지막 자동매매 판단 · {status} · {local_time(timestamp):%Y-%m-%d %H:%M:%S} KST")
             st.caption(reason + (f" · 기준 봉 {local_time(candle):%Y-%m-%d %H:%M} KST" if candle else ""))
-    executions = sorted(execution_events(path, market, fills, rows), reverse=True, key=lambda event: event[0])
-    show_auto_report(path, settings, latest_price, equity, profit, return_pct, executions, performance_panel)
+    show_auto_report(path, settings, latest_price, (equity, profit, return_pct, executions), performance_panel)
+    with performance_panel:
+        show_auto_account_reset(path, settings)
     return events, return_pct, executions
 
 
-def show_auto_report(path, settings, latest_price, equity, profit, return_pct, executions, panel):
+def show_auto_report(path, settings, latest_price, current_data, panel):
     market = settings["market"]
 
     def benchmark(first):
@@ -1213,29 +1209,45 @@ def show_auto_report(path, settings, latest_price, equity, profit, return_pct, e
         if st.button(button_label, key=f"report:{path.name}", type="primary"):
             try:
                 with st.spinner("성과를 집계하고 보고서를 작성하는 중입니다…"):
-                    report = build_auto_report(path, settings, equity, profit, return_pct, executions,
-                                               now=datetime.now(timezone.utc), benchmark=benchmark)
-                    analysis, error = interpret_report(report)
-                st.session_state["latest-auto-report"] = (path, report, analysis, error)
-                operation_logger("dashboard").info("Report generated market=%s ai_summary=%s", market, bool(analysis))
-                if error:
-                    operation_logger("dashboard").warning("Report model unavailable market=%s detail=%s", market, error)
+                    now = datetime.now(KST)
+                    reports = {}
+                    for strategy, name in strategy_files(market).items():
+                        account_path = path.parent / name
+                        if not account_path.is_file():
+                            continue
+                        if account_path == path:
+                            report_settings, data = settings, current_data
+                        else:
+                            account, _, _ = read_account(account_path)
+                            report_settings = {**strategy_settings(market, strategy, settings),
+                                               **json.loads(account["settings"])}
+                            _, _, equity, profit, return_pct, _, executions = auto_performance_data(
+                                account_path, report_settings, latest_price
+                            )
+                            data = equity, profit, return_pct, executions
+                        report = build_auto_report(account_path, report_settings, *data, now=now, benchmark=benchmark)
+                        analysis, error = interpret_report(report)
+                        reports[strategy] = (report, analysis, error)
+                    html = auto_reports_html(market, now.strftime("%Y-%m-%d %H:%M:%S"), list(reports.values()))
+                    filename = f"{market}_전체전략_자동매매_{now:%y%m%d_%H%M%S}.html"
+                st.session_state["latest-auto-report"] = (market, reports, html, filename)
+                operation_logger("dashboard").info("Report generated market=%s strategies=%d", market, len(reports))
             except (sqlite3.Error, OSError, ValueError) as error:
                 operation_logger("dashboard").warning("Report generation failed type=%s", type(error).__name__)
                 st.error("보고서에 사용할 계좌 기록을 읽지 못했습니다.")
         saved = st.session_state.get("latest-auto-report")
-        if not saved or saved[0] != path:
+        if not saved or saved[0] != market:
             return
-        _, report, analysis, error = saved
+        _, reports, html, filename = saved
+        report, analysis, error = reports.get(settings["strategy"], next(iter(reports.values())))
         with st.expander("AI 자동매매 보고서", expanded=True):
             st.caption(f"{market} · {report['strategy']} · 작성 시각 {report['generated_at']} · 모의매매 기록")
             if report["first_decision"]:
                 st.caption(f"판단 기록 {report['first_decision']} ~ {report['last_decision']} (KST)")
             if report.get("report_model"):
                 st.caption(f"보고서 모델 {report['report_model']}")
-            st.download_button("보고서 다운로드 (.md)", report_markdown(report, analysis, error),
-                               file_name=f"paper-report-{market}-{settings['strategy']}.md",
-                               mime="text/markdown", on_click="ignore")
+            st.download_button("전체 전략 보고서 다운로드 (.html)", html, file_name=filename,
+                               mime="text/html", on_click="ignore")
             st.dataframe(pd.DataFrame(report_metrics(report), columns=["지표", "값"]), hide_index=True)
             trend, trades = st.columns(2)
             if report["history"]:
@@ -1247,12 +1259,7 @@ def show_auto_report(path, settings, latest_price, equity, profit, return_pct, e
             if report["trade_counts"]:
                 counts = pd.DataFrame(list(report["trade_counts"].items()), columns=["체결 구분", "건수"])
                 trades.bar_chart(counts, x="체결 구분", y="건수")
-            breakdown = [("판단", label, count) for label, count in report["decision_counts"].items()]
-            breakdown.extend(("종료 근거", label, count) for label, count in report["exit_reasons"].items())
-            breakdown.extend(("진입 레버리지", f"{leverage}배", count)
-                             for leverage, count in report["leverage_counts"].items())
-            breakdown.extend(("진입 자금 비율", f"{ratio}%" if ratio.isdigit() else ratio, count)
-                             for ratio, count in report["entry_percent_counts"].items())
+            breakdown = report_breakdown(report)
             if breakdown:
                 st.dataframe(pd.DataFrame(breakdown, columns=["항목", "구분", "건수"]), hide_index=True)
             if report["notable_trades"]:
@@ -1266,7 +1273,8 @@ def show_auto_report(path, settings, latest_price, equity, profit, return_pct, e
 
 
 def show_auto_history(path, events, return_pct, executions):
-    decisions, returns = st.tabs(("AI 자동매매 내역", "자동 수익률 추이"))
+    st.caption("현재 선택한 코인과 전략의 누적 기록입니다. 예약 구간의 결과는 전략 비교 보고서에서 확인할 수 있습니다.")
+    decisions, returns = st.tabs(("선택 전략 판단·체결 내역", "선택 전략 누적 수익률"))
     with decisions:
         if events:
             st.caption("최근 판단 200건")
@@ -1293,72 +1301,307 @@ def show_scheduled_comparison(directory):
         try:
             job = json.loads(JOB_FILE.read_text())
             if activation_times(directory) == job["anchors"]:
-                st.session_state["comparison-report-path"] = collect_report(directory, now)
+                output = collect_report(directory, now)
+                if output:
+                    st.session_state["local-comparison-report"] = ComparisonReport(
+                        DEFAULT_MARKET, job["cutoff"], output.read_text()
+                    )
         except (OSError, ValueError, KeyError) as error:
             operation_logger("dashboard").warning("Scheduled comparison check failed type=%s", type(error).__name__)
-    output = st.session_state.get("comparison-report-path")
-    if output:
-        st.download_button("비트코인 전략 비교 보고서 다운로드", output.read_text(),
-                           file_name=output.name, mime="text/markdown", on_click="ignore")
+    return st.session_state.get("local-comparison-report")
 
 
-def show_cloud_comparison(path):
-    st.subheader("자동매매 전략 자정 비교")
+def comparison_amount_style(value):
+    try:
+        return signed_style(float(value.replace(",", "").rstrip("원%")))
+    except ValueError:
+        return ""
+
+
+def comparison_table_style(frame, columns):
+    return frame.style.format(escape="html").map(comparison_amount_style, subset=columns).hide(axis="index")
+
+
+RESIZABLE_COMPARISON_TABLE_CSS = """
+.comparison-fills-scroll {
+    overflow: auto;
+    resize: vertical;
+    height: 500px;
+    min-height: 140px;
+    border: 1px solid #aeb6c1;
+    border-radius: .5rem;
+}
+.comparison-fills-scroll table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.comparison-fills-scroll th, .comparison-fills-scroll td {
+    padding: .55rem .75rem;
+    border-bottom: 1px solid #aeb6c1;
+    text-align: left;
+}
+"""
+
+
+def comparison_report_html(summary, fills, summary_selection, fill_selection, *, reports=()):
+    sections = []
+    for title, table, selection, strategy_column, table_class in (
+        ("전략 성과", summary, summary_selection, 2, "table"),
+        ("체결 기록", fills, fill_selection, 3, "table comparison-fills-scroll"),
+    ):
+        market, strategy = selection
+        sections.append(f"""
+<section data-market="{escape(market)}" data-strategy="{escape(strategy)}" data-strategy-column="{strategy_column}">
+<h2>{title} <span class="count" aria-live="polite"></span></h2>
+<label>코인 종목 <select class="market"><option>전체</option></select></label>
+<label>전략 <select class="strategy"><option>전체</option></select></label>
+{'<p>표의 오른쪽 아래 모서리를 드래그해 높이를 조절하세요.</p>' if strategy_column == 3 else ''}
+<p class="empty" hidden>선택한 조건의 기록이 없습니다.</p>
+<div class="{table_class}">{table.to_html()}</div>
+</section>""")
+    return f"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>전략 비교 보고서</title>
+<style>
+body {{ font: 16px system-ui, sans-serif; margin: 2rem auto; max-width: 76rem; padding: 0 1rem; }}
+label {{ display: inline-block; margin: 0 1rem .75rem 0; }}
+select {{ font: inherit; }}
+.table {{ overflow: auto; border: 1px solid #aeb6c1; border-radius: .5rem; }}
+{RESIZABLE_COMPARISON_TABLE_CSS}
+table {{ width: 100%; border-collapse: collapse; white-space: nowrap; }}
+th, td {{ padding: .55rem .75rem; border-bottom: 1px solid #ddd; text-align: left; }}
+th {{ position: sticky; top: 0; background: #f5f6f8; }}
+</style>
+</head>
+<body>
+<h1>전략 비교 보고서</h1>
+{"".join(f"<p>{escape(comparison_run_label(report))}</p>" for report in reports)}
+{"".join(sections)}
+<script>
+const all = "전체";
+function setOptions(select, values, choice) {{
+    const options = [all, ...[...new Set(values)].sort()];
+    select.replaceChildren(...options.map(value => new Option(value, value)));
+    select.value = options.includes(choice) ? choice : all;
+}}
+for (const section of document.querySelectorAll("section[data-strategy-column]")) {{
+    const market = section.querySelector(".market");
+    const strategy = section.querySelector(".strategy");
+    const strategyColumn = Number(section.dataset.strategyColumn);
+    const rows = Array.from(section.querySelectorAll("tbody tr"), row => ({{
+        row, market: row.cells[0].textContent, strategy: row.cells[strategyColumn].textContent,
+    }}));
+    const filter = (previousStrategy) => {{
+        const matching = rows.filter(entry => market.value === all || market.value === entry.market);
+        setOptions(strategy, matching.map(entry => entry.strategy), previousStrategy);
+        let visible = 0;
+        for (const entry of rows) {{
+            entry.row.hidden = (market.value !== all && market.value !== entry.market)
+                || (strategy.value !== all && strategy.value !== entry.strategy);
+            if (!entry.row.hidden) visible++;
+        }}
+        section.querySelector(".count").textContent = visible.toLocaleString("ko-KR") + "건";
+        section.querySelector(".empty").hidden = visible > 0;
+        section.querySelector(".table").hidden = visible === 0;
+    }};
+    setOptions(market, rows.map(entry => entry.market), section.dataset.market);
+    filter(section.dataset.strategy);
+    market.addEventListener("change", () => filter(strategy.value));
+    strategy.addEventListener("change", () => filter(strategy.value));
+}}
+</script>
+</body>
+</html>"""
+
+
+def filter_comparison_table(frame, label, key):
+    market_col, strategy_col = st.columns(2)
+    market = market_col.selectbox(f"{label} 코인 종목", ("전체", *sorted(frame["종목"].unique())),
+                                  key=f"{key}-market")
+    if market != "전체":
+        frame = frame[frame["종목"] == market]
+    strategy = strategy_col.selectbox(f"{label} 전략", ("전체", *sorted(frame["전략"].unique())),
+                                      key=f"{key}-strategy")
+    if strategy != "전체":
+        frame = frame[frame["전략"] == strategy]
+    return frame, (market, strategy)
+
+
+def comparison_run_label(report):
+    end = report.ended_at.strftime("%Y-%m-%d %H:%M:%S")
+    if report.started_at:
+        start = datetime.fromisoformat(report.started_at).astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
+        end = f"{start} ~ {end}"
+    return f"{report.market} · {end} KST · {report.status}"
+
+
+def comparison_download_name(day, report, daily_reports, *, market="전체"):
+    if report is None:
+        suffix = "" if market == "전체" else "_전체"
+        return f"{market}_{day:%y%m%d}{suffix}.html"
+    same_market = sorted((item for item in daily_reports if item.market == report.market),
+                         key=lambda item: item.ended_at)
+    number = same_market.index(report) + 1
+    suffix = f"_{number:02}" if number > 1 else ""
+    return f"{report.market}_{day:%y%m%d}{suffix}.html"
+
+
+def show_comparison_reports(reports):
+    if not reports:
+        return
+    with st.expander("전략 비교 보고서 보기"):
+        date_col, market_col, report_col = st.columns(3)
+        dates = sorted({report.ended_at.date() for report in reports}, reverse=True)
+        day = date_col.selectbox("보고서 완료 날짜 (KST)", dates, key="comparison-report-date",
+                                 format_func=lambda date: date.isoformat())
+        daily = {f"{report.market}:{report.cutoff}": report for report in reports if report.ended_at.date() == day}
+        markets = sorted({report.market for report in daily.values()})
+        market = market_col.selectbox("코인 종목", ("전체", *markets), key=f"comparison-archive-market:{day.isoformat()}",
+                                      format_func=lambda code: "전체 코인" if code == "전체" else code)
+        matching = {key: report for key, report in daily.items() if market == "전체" or report.market == market}
+        options = list(matching)
+        if len(matching) > 1:
+            options.append("전체")
+        all_label = "이 날짜 전체" if market == "전체" else "이 코인의 예약 전체"
+        choice = report_col.selectbox(
+            "완료된 예약", options, key=f"comparison-report-run:{day.isoformat()}:{market}",
+            format_func=lambda key: all_label if key == "전체" else comparison_run_label(matching[key]),
+        )
+        selected = list(matching.values()) if choice == "전체" else [matching[choice]]
+        filename = comparison_download_name(day, None if choice == "전체" else selected[0],
+                                            daily.values(), market=market)
+        summary_rows = []
+        fill_rows = []
+        for report in selected:
+            date = comparison_day(report.ended_at).isoformat()
+            ended = report.ended_at.strftime("%Y-%m-%d %H:%M:%S")
+            summary_rows.extend([report.market, date, *row, ended]
+                                for row in comparison_table(report.report, "| 전략 | 평가액 |"))
+            for timestamp, *row in comparison_table(report.report, "| 시각 (KST) | 전략 | 체결 |"):
+                fill_day, separator, clock = timestamp.partition(" ")
+                fill_rows.append([report.market, fill_day if separator else date,
+                                  clock if separator else timestamp, *row, ended])
+        summary = pd.DataFrame(summary_rows, columns=[
+            "종목", "집계일", "전략", "평가액", "순손익", "수익률", "진입 / 종료", "판단",
+            "마지막 기록 (KST)", "예약 종료 (KST)",
+        ])
+        fills = pd.DataFrame(fill_rows, columns=[
+            "종목", "집계일", "시각 (KST)", "전략", "체결", "체결가", "실현 손익", "예약 종료 (KST)",
+        ]).sort_values(["집계일", "시각 (KST)"], ascending=False, kind="stable")
+        summary_amounts = ["순손익", "수익률"]
+        fill_amounts = ["실현 손익"]
+        visible_summary, summary_selection = filter_comparison_table(summary, "보고서", "comparison-report")
+        if not visible_summary.empty:
+            st.dataframe(comparison_table_style(visible_summary, summary_amounts), hide_index=True)
+        st.write("체결 기록")
+        visible_fills, fill_selection = filter_comparison_table(fills, "체결 기록", "comparison-fills")
+        if visible_fills.empty:
+            st.caption("선택한 조건의 체결 기록이 없습니다.")
+        else:
+            st.caption(f"{len(visible_fills):,}건")
+            st.caption("표의 오른쪽 아래 모서리를 드래그해 높이를 조절하세요.")
+            table = comparison_table_style(visible_fills, fill_amounts).to_html()
+            st.html(f'<style>{RESIZABLE_COMPARISON_TABLE_CSS}</style>'
+                    f'<div class="comparison-fills-scroll">{table}</div>')
+        st.download_button("보고서 다운로드",
+                           comparison_report_html(comparison_table_style(summary, summary_amounts),
+                                                  comparison_table_style(fills, fill_amounts),
+                                                  summary_selection, fill_selection, reports=selected),
+                           file_name=filename,
+                           mime="text/html", on_click="ignore", key="comparison-report-download")
+
+
+def show_cloud_comparison(path, settings, local_report=None):
+    current_market = settings["market"]
+    st.subheader("자동매매 예약 및 수익률 보고서")
     now = datetime.now(KST)
-    cutoff = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     job = read_cloud_comparison(path)
-    st.session_state["cloud-comparison-online-market"] = None
     pending = False
     if job:
         deadline = datetime.fromisoformat(job.cutoff).astimezone(KST)
-        st.caption(f"예약 종목 {job.market} · 마감 {deadline:%Y-%m-%d %H:%M} KST")
+        st.caption(f"예약 종목 {job.market} · 종료 시각 {deadline:%Y-%m-%d %H:%M:%S} KST")
+        if job.strategies:
+            st.caption("예약 전략 · " + ", ".join(AUTO_STRATEGIES[strategy] for strategy in job.strategies))
         if job.report:
-            date = deadline.date() - timedelta(days=1)
             st.success("비교 보고서가 준비됐습니다.")
-            st.download_button("클라우드 전략 비교 보고서 다운로드", job.report,
-                               file_name=f"{job.market.lower()}-comparison-{date}.md",
-                               mime="text/markdown", on_click="ignore")
         elif now < deadline:
             pending = True
             remaining = ceil((deadline - now).total_seconds())
             hours, seconds = divmod(remaining, 3600)
             minutes, seconds = divmod(seconds, 60)
-            st.metric("마감까지 남은 시간", f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+            st.metric("자동매매 종료까지 남은시간", f"{hours:02d}:{minutes:02d}:{seconds:02d}")
             if job.last_check:
                 last = datetime.fromisoformat(job.last_check).astimezone(KST)
                 if timedelta(0) <= now - last <= timedelta(minutes=3):
-                    st.session_state["cloud-comparison-online-market"] = job.market
                     st.success(f"클라우드 작업 진행 중 · 마지막 확인 {last:%H:%M:%S} KST")
                 else:
                     st.warning(f"클라우드 작업 확인 지연 · 마지막 확인 {last:%H:%M:%S} KST")
             else:
-                st.info("예약 완료 · GitHub Actions에서 Midnight strategy comparison을 실행해 주세요.")
-                st.code(deadline.isoformat(), language=None)
+                st.info("예약 완료 · 자동매매 작업 프로세스의 첫 확인을 기다리고 있습니다.")
+            if st.button("지금 예약 종료하고 보고서 받기", key="cloud-comparison-stop"):
+                finish_cloud_comparison(path, job, datetime.now(KST))
+                st.rerun(scope="app")
+            st.caption("예약 종목의 자동매매를 종료하며, 기존 포지션은 유지합니다.")
         else:
-            pending = now - deadline < timedelta(minutes=5)
-            if pending:
+            pending = True
+            if now - deadline < timedelta(minutes=3):
                 st.info("마감 시각에 도달했습니다. 작업이 보고서를 저장 중인지 확인하고 있습니다.")
             else:
-                st.warning("마감 후 보고서가 저장되지 않았습니다. GitHub Actions 실행 기록을 확인해 주세요.")
+                st.warning("종료 시각이 지났습니다. 작업 프로세스가 다시 연결되면 보고서가 생성됩니다.")
+
+    reports = read_cloud_reports(path, job)
+    if local_report and not any((report.market, report.ended_at) == (local_report.market, local_report.ended_at)
+                                for report in reports):
+        reports.append(local_report)
+        reports.sort(key=lambda report: report.ended_at, reverse=True)
+    show_comparison_reports(reports)
 
     if pending:
-        st.button("자정 비교 예약", key="cloud-comparison-reserve", disabled=True)
+        st.button("자동매매 예약", key="cloud-comparison-reserve", disabled=True)
         return
 
-    markets = set()
-    for database in path.parent.glob("paper-auto-*.sqlite3"):
-        match = re.fullmatch(r"paper-auto-(KRW-[A-Z0-9]+)(?:-.*)?\.sqlite3", database.name)
-        if not match or database.name not in strategy_files(match[1]).values():
-            continue
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-            if auto_enabled(db):
-                markets.add(match[1])
-    if not markets:
-        st.caption("비교할 종목에서 자동 모의매매를 시작하면 여기에 표시됩니다.")
-    market = st.selectbox("비교할 코인", sorted(markets), key="cloud-comparison-market", disabled=not markets)
-    st.caption(f"다음 마감 {cutoff:%Y-%m-%d %H:%M} KST · 선택 종목에서 켜 둔 전략을 실행합니다.")
-    if st.button("자정 비교 예약", key="cloud-comparison-reserve", disabled=market is None):
-        schedule_cloud_comparison(path, cutoff, market)
+    try:
+        names = load_krw_market_names()
+    except (URLError, TimeoutError, ValueError, KeyError, TypeError):
+        names = {}
+        st.caption("원화 마켓 목록을 가져오지 못했습니다. 현재 차트 종목을 예약할 수 있습니다.")
+    markets = [current_market, *sorted(set(names) - {current_market})]
+    market = st.selectbox("예약할 코인", markets, key="cloud-comparison-market",
+                          format_func=lambda code: f"{names[code]} ({code})" if code in names else code)
+    date_col, time_col = st.columns(2)
+    end_date = date_col.date_input("종료 날짜 (KST)", value=now.date() + timedelta(days=1),
+                                  key="cloud-comparison-end-date")
+    end_time = time_col.time_input("종료 시간 (KST)", value=datetime.min.time(), step=60,
+                                  key="cloud-comparison-end-time")
+    cutoff = datetime.combine(end_date, end_time, tzinfo=KST)
+    strategies = st.multiselect("예약할 매매 전략", tuple(AUTO_STRATEGIES), format_func=AUTO_STRATEGIES.__getitem__,
+                                key="cloud-comparison-strategies", placeholder="전략을 하나 이상 선택하세요")
+    sizing = {}
+    if any(strategy != LLM_STRATEGY for strategy in strategies):
+        leverage_col, cash_col = st.columns(2)
+        leverage = leverage_col.select_slider("예약 레버리지", tuple(LEVERAGE_LEVELS.values()),
+                                              value=DEFAULT_LEVERAGE, format_func=lambda value: f"{value}배",
+                                              key="cloud-comparison-leverage")
+        percent = cash_col.select_slider("예약 가용 현금 사용 비율", ENTRY_PERCENTAGES, value=ENTRY_PERCENTAGES[0],
+                                         format_func=lambda value: f"{value}%", key="cloud-comparison-cash-percent")
+        sizing = {"rapid_leverage": leverage, "rapid_entry_percent": percent}
+    missing_key = LLM_STRATEGY in strategies and not openai_settings()[0]
+    if LLM_STRATEGY in strategies:
+        st.caption("AI 에이전트는 진입할 때마다 레버리지와 가용 현금 사용 비율을 결정합니다.")
+    if missing_key:
+        st.warning("AI 에이전트를 예약하려면 서버에 OpenAI API 키를 설정해야 합니다.")
+    if cutoff <= now:
+        st.caption("현재 시각 이후로 종료 날짜와 시간을 선택하세요.")
+    if st.button("자동매매 예약", key="cloud-comparison-reserve",
+                 disabled=not strategies or cutoff <= now or missing_key, type="primary"):
+        started_at = datetime.now(KST)
+        if cutoff <= started_at:
+            st.warning("종료 시각이 지났습니다. 시간을 다시 선택하세요.")
+            return
+        start_reserved_strategies(path, market, strategies, sizing, settings, started_at)
+        schedule_cloud_comparison(path, cutoff, market, started_at=started_at, strategies=strategies)
+        if market != current_market:
+            st.session_state["next-market"] = market
         st.rerun(scope="app")
 
 
@@ -1409,9 +1652,10 @@ def show_account(path, config, *, guest, mode):
             render_account(path, guest=True, mode=None)
         else:
             with show_storage_error(), account_changes(config):
-                show_scheduled_comparison(path.parent)
                 if mode == "자동매매":
-                    show_cloud_comparison(base_account_path())
+                    account, _, _ = read_account(path)
+                    show_cloud_comparison(base_account_path(), json.loads(account["settings"]),
+                                          show_scheduled_comparison(path.parent))
                 render_account(path, guest=False, mode=mode)
     except Exception as error:
         frame = error.__traceback__
@@ -1516,7 +1760,16 @@ def render_account(path, *, guest, mode):
     executions = []
     if mode == "자동매매":
         with order_panel.container(border=True):
-            auto_path, auto_settings = show_auto_account(path, settings)
+            show_backtest_settings(settings)
+        files = strategy_files(market)
+        available = [strategy for strategy, name in files.items() if (path.parent / name).is_file()]
+        strategy = (performance_panel.selectbox("성과를 볼 전략", available, format_func=AUTO_STRATEGIES.__getitem__,
+                                                key=f"performance-strategy:{market}") if available else "bollinger")
+        auto_path = path.parent / files[strategy]
+        auto_settings = strategy_settings(market, strategy, settings)
+        if available:
+            strategy_account, _, _ = read_account(auto_path)
+            auto_settings.update(json.loads(strategy_account["settings"]))
         events, return_pct, executions = show_auto_performance(
             auto_path, auto_settings, live.closing if live else None, performance_panel
         )

@@ -4,7 +4,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import sqlite3
 import tempfile
 import time
@@ -49,6 +48,25 @@ def set_auto_enabled(db, enabled):
     db.execute("""CREATE TABLE IF NOT EXISTS auto_schedule (
         id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)))""")
     db.execute("INSERT OR REPLACE INTO auto_schedule VALUES (1, ?)", (int(enabled),))
+
+
+def finish_cloud_comparison(base, job, now):
+    deadline = datetime.fromisoformat(job.cutoff)
+    cutoff = min(now, deadline)
+    started_at = datetime.fromisoformat(job.started_at) if job.started_at else None
+    report = build_cloud_comparison(base.parent, cutoff, job.market, started_at=started_at, strategies=job.strategies)
+    changed = [base]
+    for strategy, name in strategy_files(job.market).items():
+        if job.strategies is not None and strategy not in job.strategies:
+            continue
+        path = base.parent / name
+        if path.is_file():
+            with closing(sqlite3.connect(path)) as db, db:
+                if auto_enabled(db):
+                    set_auto_enabled(db, False)
+                    changed.append(path)
+    update_cloud_comparison(base, now, report, cutoff=cutoff, ended_early=now < deadline)
+    return changed
 
 
 def heartbeat_path():
@@ -120,43 +138,44 @@ def process_database(path, *, now, candle_loader):
 def process_snapshot(config, row, *, now, candle_loader, cloud_cutoff=None):
     user_id = str(UUID(row["user_id"]))
     files = unpack(row["snapshot"])
-    auto_names = [name for name in files if re.fullmatch(r"paper-auto-KRW-[A-Z0-9]+(?:-[a-z0-9]+-v[0-9]+)?\.sqlite3", name)]
-    if not auto_names and cloud_cutoff is None:
-        return
     updated = {}
+    sweep_started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="paper-worker-") as directory:
         root = Path(directory)
-        cloud_state = None
-        if cloud_cutoff is not None:
-            base = root / "paper.sqlite3"
-            base.write_bytes(files[base.name])
-            cloud_state = read_cloud_comparison(base)
-            if (not cloud_state or cloud_state.report is not None
-                    or datetime.fromisoformat(cloud_state.cutoff) != cloud_cutoff):
-                return
-            comparison_files = strategy_files(cloud_state.market).values()
-            auto_names = [name for name in auto_names if name in comparison_files]
-        for name in auto_names:
+        base = root / "paper.sqlite3"
+        base.write_bytes(files[base.name])
+        cloud_state = read_cloud_comparison(base)
+        if cloud_state is None or cloud_state.report is not None:
+            return
+        cutoff = datetime.fromisoformat(cloud_state.cutoff)
+        if cloud_cutoff is not None and cutoff != cloud_cutoff:
+            return
+        for strategy, name in strategy_files(cloud_state.market).items():
+            if name not in files or (cloud_state.strategies is not None and strategy not in cloud_state.strategies):
+                continue
             path = root / name
             path.write_bytes(files[name])
-            if cloud_cutoff is not None and now >= cloud_cutoff:
+            if now + timedelta(seconds=time.monotonic() - sweep_started) >= cutoff:
                 continue
             try:
                 process_database(path, now=now, candle_loader=candle_loader)
             except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as error:
                 LOGGER.warning("Could not evaluate automatic strategy file=%s type=%s", name, type(error).__name__)
+                path.write_bytes(files[name])
+                continue
+            if now + timedelta(seconds=time.monotonic() - sweep_started) >= cutoff:
+                path.write_bytes(files[name])
                 continue
             data = path.read_bytes()
             if data != files[name]:
                 updated[name] = data
-        if cloud_state:
-            if now >= cloud_cutoff:
-                report = build_cloud_comparison(root, cloud_cutoff, cloud_state.market)
-                update_cloud_comparison(base, now, report)
-                updated[base.name] = base.read_bytes()
-            elif not cloud_state.last_check or now - datetime.fromisoformat(cloud_state.last_check) >= timedelta(minutes=1):
-                update_cloud_comparison(base, now)
-                updated[base.name] = base.read_bytes()
+        checked_at = now + timedelta(seconds=time.monotonic() - sweep_started)
+        if checked_at >= cutoff:
+            changed = finish_cloud_comparison(base, cloud_state, checked_at)
+            updated.update((path.name, path.read_bytes()) for path in changed)
+        elif not cloud_state.last_check or now - datetime.fromisoformat(cloud_state.last_check) >= timedelta(minutes=1):
+            update_cloud_comparison(base, now)
+            updated[base.name] = base.read_bytes()
     if updated:
         try:
             publish_account_snapshot(config, user_id, row["revision"], {**files, **updated})

@@ -15,6 +15,7 @@ from streamlit.testing.v1 import AppTest
 import agent
 import supabase_accounts as auth
 from auto_runner import process_snapshot
+from cloud_comparison import read_cloud_comparison, read_cloud_reports
 from dashboard import account_performance, trade_source
 from price_colors import NEGATIVE, POSITIVE, direction_color
 
@@ -150,6 +151,10 @@ class DashboardTests(unittest.TestCase):
         next(item for item in app.radio if item.label == "매매 방식").set_value(mode).run()
         self.assertFalse(app.exception)
 
+    def reserve(self, app, *strategies):
+        app.multiselect(key="cloud-comparison-strategies").set_value(list(strategies or ("bollinger",))).run()
+        self.click(app, "자동매매 예약")
+
     def auto_progress(self, app):
         directory = Path(app.session_state["account-directory"].name)
         with closing(sqlite3.connect(directory / "paper-auto-KRW-BTC.sqlite3")) as db:
@@ -163,8 +168,11 @@ class DashboardTests(unittest.TestCase):
             process_snapshot({}, row, now=minute, candle_loader=candles)
         if not expect_update:
             market.assert_not_called()
-            publish.assert_not_called()
-            return
+            if not publish.called:
+                return
+            old = auth.unpack(row["snapshot"])
+            self.assertTrue(all(old[name] == content for name, content in publish.call_args.args[3].items()
+                                if name != "paper.sqlite3"))
         _, _, revision, files = publish.call_args.args
         self.rows[USER_ID] = {"revision": revision + 1, "snapshot": auth.pack(files)}
         app.run()
@@ -194,14 +202,14 @@ class DashboardTests(unittest.TestCase):
         guide = next(item.value for item in app.caption if "종목과 주문 조건" in item.value)
         self.assertIn("선택한 전략이 시세를 확인", guide)
         self.assertTrue(app.get("vega_lite_chart"))
-        self.assertFalse(any(box.label == "자동매매 전략 선택" for box in app.selectbox))
+        self.assertFalse(any(box.label == "매매 전략 선택" for box in app.selectbox))
         self.assertFalse(any(item.label == "모의매매 유형" for item in app.radio))
 
         self.select_mode(app, "자동매매")
         chart, controls = [
             column for column in app.get("column")
             if column.get("vega_lite_chart")
-            or any(box.label == "자동매매 전략 선택" for box in column.selectbox)
+            or any(box.label == "매매 전략 선택" for box in column.selectbox)
         ]
         self.assertTrue(chart.get("vega_lite_chart"))
         performance = next(container for container in app.get("container")
@@ -210,18 +218,18 @@ class DashboardTests(unittest.TestCase):
         workspace = next(container for container in app.get("container") if container.key == "market-workspace")
         self.assertIs(next(iter(workspace.children.values())), performance)
         self.assertTrue(performance.info)
-        self.assertTrue(any(item.value == "자동매매 설정" for item in controls.subheader))
+        self.assertTrue(any(item.value == "과거 수익률 분석" for item in controls.subheader))
         self.assertGreater(chart.weight, controls.weight)
-        next(box for box in app.selectbox if box.label == "자동매매 전략 선택").select("rsi14").run()
+        app.selectbox(key="backtest-strategy").select("rsi14").run()
         self.assertFalse(any(item.label == "모의매매 유형" for item in app.radio))
 
         self.select_mode(app, "수동매매")
         self.assertTrue(app.get("vega_lite_chart"))
         self.assertTrue(any(item.label == "모의매매 유형" for item in app.radio))
-        self.assertFalse(any(box.label == "자동매매 전략 선택" for box in app.selectbox))
+        self.assertFalse(any(box.label == "매매 전략 선택" for box in app.selectbox))
 
         self.select_mode(app, "자동매매")
-        self.assertEqual(next(box.value for box in app.selectbox if box.label == "자동매매 전략 선택"), "rsi14")
+        self.assertEqual(app.selectbox(key="backtest-strategy").value, "rsi14")
 
     def test_guest_can_view_market_and_sign_up_directly(self):
         app = self.app()
@@ -257,6 +265,20 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(app.session_state["active-market"], "KRW-ETH")
             self.assertTrue(app.get("vega_lite_chart"))
         self.assertNotIn("login", app.session_state)
+
+    def test_reservation_can_select_market_before_any_strategy_is_enabled(self):
+        app = self.app()
+        self.login(app, USER_EMAIL, "initial-password")
+        self.select_mode(app, "자동매매")
+        market = app.selectbox(key="cloud-comparison-market")
+        self.assertEqual(market.label, "예약할 코인")
+        self.assertIn("이더리움 (KRW-ETH)", market.options)
+        self.assertTrue(app.button(key="cloud-comparison-reserve").proto.disabled)
+        market.select("KRW-ETH").run()
+        self.reserve(app, "bollinger", "sma20")
+        self.assertEqual(app.session_state["active-market"], "KRW-ETH")
+        self.assertTrue(any("예약 종목 KRW-ETH" in caption.value for caption in app.caption))
+        self.assertTrue(any("볼린저 밴드, SMA 20" in caption.value for caption in app.caption))
 
     def test_manual_tabs_keep_order_cancellation_and_cash_controls_working(self):
         app = self.app()
@@ -343,7 +365,7 @@ class DashboardTests(unittest.TestCase):
         app = self.app()
         self.login(app, USER_EMAIL, "initial-password")
         self.select_mode(app, "자동매매")
-        self.click(app, "자동 모의매매 시작")
+        self.reserve(app)
         chart_snapshot = app.session_state["market-chart-snapshot"]
         self.auto_sweep(app, self.auto_progress(app) + timedelta(minutes=1), 123.45, "long")
         self.assertEqual(app.session_state["market-chart-snapshot"]["sampled_at"], chart_snapshot["sampled_at"])
@@ -375,7 +397,7 @@ class DashboardTests(unittest.TestCase):
                             for layer in price_layers))
         chart_column = next(column for column in app.get("column") if chart in column.get("container"))
         self.assertEqual([tab.label for tab in chart_column.tabs],
-                         ["AI 자동매매 내역", "자동 수익률 추이"])
+                         ["선택 전략 판단·체결 내역", "선택 전략 누적 수익률"])
         self.select_mode(app, "수동매매")
         self.assertEqual(sum(metric.value == "1,000,000.00 KRW" for metric in app.metric
                              if metric.label == "가용 현금"), 1)
@@ -418,23 +440,27 @@ class DashboardTests(unittest.TestCase):
                 ]
             return candles(args, before, count=count, seconds=seconds)
 
-        next(box for box in app.selectbox if box.label == "자동매매 전략 선택").select("sma20").run()
+        app.selectbox(key="backtest-strategy").select("sma20").run()
         self.assertEqual(next(box for box in app.multiselect if box.label == "차트 지표").value, [])
         with patch.object(agent, "recent_candles", side_effect=history):
             self.click(app, "과거 시세로 검증하기")
             self.assertTrue(any(metric.label == "최종 평가액" for metric in app.metric))
             backtest = next(item for item in app.expander if item.label == "과거 차트로 수익률 계산해 보기")
             self.assertTrue(any("과거에 거래했다면 수익률" in item.value for item in backtest.caption))
+            self.assertTrue(any("현물 · 진입당 가용 현금 20%" in item.value for item in backtest.caption))
             self.assertTrue(any("비용 반영 후 최종 평가액" in item.value and "줄었습니다" in item.value
                                 for item in backtest.markdown))
             self.assertTrue(any("마지막 봉의 종가" in item.value for item in backtest.markdown))
-            self.click(app, "자동 모의매매 시작")
+            next(item for item in app.select_slider if item.label == "레버리지").set_value("High").run()
+            next(item for item in app.select_slider if item.label == "가용 현금 사용 비율").set_value(40).run()
+            self.assertFalse(any(metric.label == "최종 평가액" for metric in app.metric))
+            self.click(app, "과거 시세로 검증하기")
+            backtest = next(item for item in app.expander if item.label == "과거 차트로 수익률 계산해 보기")
+            self.assertTrue(any("레버리지 10배 롱 · 진입당 가용 현금 40%" in item.value for item in backtest.caption))
+            self.assertTrue(any(metric.label == "최종 평가액" for metric in backtest.metric))
         directory = Path(app.session_state["account-directory"].name)
-        self.assertTrue((directory / "paper-auto-KRW-BTC-sma20-v1.sqlite3").is_file())
-        next(box for box in app.selectbox if box.label == "자동매매 전략 선택").select("bollinger").run()
-        self.assertTrue(any(button.label == "자동 모의매매 시작" for button in app.button))
-        next(box for box in app.selectbox if box.label == "자동매매 전략 선택").select("sma20").run()
-        self.assertTrue(any(button.label == "자동 모의매매 종료" for button in app.button))
+        self.assertFalse((directory / "paper-auto-KRW-BTC-sma20-v1.sqlite3").is_file())
+        self.assertTrue(app.button(key="cloud-comparison-reserve").proto.disabled)
 
     def test_short_order_screen_places_and_closes_position(self):
         app = self.app()
@@ -462,16 +488,15 @@ class DashboardTests(unittest.TestCase):
         app = self.app()
         self.login(app, USER_EMAIL, "initial-password")
         self.select_mode(app, "자동매매")
-        slider = next(item for item in app.select_slider if item.label == "부자 되고 싶은 마음")
-        self.assertEqual(slider.value, "Light")
-        self.assertEqual(slider.options, ["Light · 2배", "Medium · 5배", "High · 10배", "Ultra · 20배"])
-        self.assertFalse(any("한 번만 모의매매" == item.label for item in app.expander))
-        slider.set_value("High").run()
-        allocation = next(item for item in app.select_slider if item.label == "가용 현금 사용 비율")
+        slider = next(item for item in app.select_slider if item.label == "레버리지")
+        self.assertEqual(slider.value, "현물")
+        app.multiselect(key="cloud-comparison-strategies").set_value(["bollinger"]).run()
+        app.select_slider(key="cloud-comparison-leverage").set_value(10).run()
+        allocation = app.select_slider(key="cloud-comparison-cash-percent")
         self.assertEqual(allocation.value, 20)
         self.assertEqual(allocation.options, ["20%", "40%", "60%", "80%", "100%"])
         allocation.set_value(60).run()
-        self.click(app, "자동 모의매매 시작")
+        self.click(app, "자동매매 예약")
         self.auto_sweep(app, self.auto_progress(app) + timedelta(minutes=1), 100, "short")
         directory = Path(app.session_state["account-directory"].name)
         with closing(sqlite3.connect(directory / "paper-auto-KRW-BTC.sqlite3")) as db:
@@ -480,43 +505,75 @@ class DashboardTests(unittest.TestCase):
         self.click(app, "로그아웃")
         self.login(app, USER_EMAIL, "initial-password")
         self.select_mode(app, "자동매매")
-        slider = next(item for item in app.select_slider if item.label == "부자 되고 싶은 마음")
-        self.assertEqual(slider.value, "High")
-        self.assertTrue(slider.proto.disabled)
-        self.assertEqual(next(item.value for item in app.select_slider if item.label == "가용 현금 사용 비율"), 60)
-        self.click(app, "자동 모의매매 종료")
-        self.assertFalse(next(item for item in app.select_slider if item.label == "부자 되고 싶은 마음").proto.disabled)
+        self.assertTrue(app.button(key="cloud-comparison-reserve").proto.disabled)
+        self.click(app, "지금 예약 종료하고 보고서 받기")
+        self.assertFalse(next(item for item in app.select_slider if item.label == "레버리지").proto.disabled)
         self.click(app, "로그아웃")
         self.login(app, USER_EMAIL, "initial-password")
         self.select_mode(app, "자동매매")
-        self.assertTrue(any(button.label == "자동 모의매매 시작" for button in app.button))
-        self.assertFalse(any(button.label == "자동 모의매매 종료" for button in app.button))
+        self.assertTrue(any(item.value == "비교 보고서가 준비됐습니다." for item in app.success))
+        self.assertFalse(any(button.label == "지금 예약 종료하고 보고서 받기" for button in app.button))
+
+    def test_strategy_account_reset_clears_only_selected_account_and_keeps_reports(self):
+        app = self.app()
+        self.login(app, USER_EMAIL, "initial-password")
+        self.select_mode(app, "자동매매")
+        self.reserve(app, "bollinger", "sma20")
+        reset_key = "reset-auto-account:paper-auto-KRW-BTC.sqlite3"
+        self.assertFalse(any(button.key == reset_key for button in app.button))
+        self.auto_sweep(app, self.auto_progress(app) + timedelta(minutes=1), 100, "long")
+        self.click(app, "지금 예약 종료하고 보고서 받기")
+
+        root = Path(app.session_state["account-directory"].name)
+        base = root / "paper.sqlite3"
+        selected = root / "paper-auto-KRW-BTC.sqlite3"
+        other = root / "paper-auto-KRW-BTC-sma20-v1.sqlite3"
+        archive = read_cloud_reports(base, read_cloud_comparison(base))
+        self.assertEqual(len(archive), 1)
+        sibling_data = other.read_bytes()
+        with closing(sqlite3.connect(selected)) as db:
+            self.assertLess(db.execute("SELECT cash FROM account").fetchone()[0], 1_000_000)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM leverage_positions").fetchone()[0], 1)
+
+        self.assertTrue(app.button(key=reset_key).proto.disabled)
+        confirm_key = "reset-auto-account-confirm:paper-auto-KRW-BTC.sqlite3"
+        app.checkbox(key=confirm_key).check().run()
+        self.click(app, "100만 원으로 초기화")
+        self.assertTrue(app.button(key=reset_key).proto.disabled)
+        with closing(sqlite3.connect(selected)) as db:
+            self.assertEqual(db.execute("SELECT cash, units, trades FROM account").fetchone(), (1_000_000, 0, 0))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM fills").fetchone()[0], 0)
+            tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertFalse({"leverage_positions", "auto_run_log", "auto_schedule"} & tables)
+            self.assertEqual(db.execute("SELECT return_pct FROM returns_by_hour").fetchall(), [(0.0,)])
+        self.assertEqual(other.read_bytes(), sibling_data)
+        self.assertEqual(read_cloud_reports(base, read_cloud_comparison(base)), archive)
 
     def test_restart_records_status_and_worker_fill_appears_in_combined_history(self):
         app = self.app()
         self.login(app, USER_EMAIL, "initial-password")
         self.select_mode(app, "자동매매")
         with patch("rapid_paper.rapid_market") as market:
-            self.click(app, "자동 모의매매 시작")
+            self.reserve(app)
             market.assert_not_called()
 
-        history = next(tab for tab in app.tabs if tab.label == "AI 자동매매 내역")
+        history = next(tab for tab in app.tabs if tab.label == "선택 전략 판단·체결 내역")
         self.assertEqual(history.dataframe[0].value["판단"].tolist(), ["활성화"])
         self.assertFalse(history.expander)
         activated = self.auto_progress(app)
         self.auto_sweep(app, activated, 100, "long", expect_update=False)
         self.auto_sweep(app, activated + timedelta(minutes=1), 100, "long")
 
-        self.click(app, "자동 모의매매 종료")
-        self.click(app, "자동 모의매매 시작")
-        history = next(tab for tab in app.tabs if tab.label == "AI 자동매매 내역")
-        self.assertEqual(history.dataframe[0].value["판단"].tolist(), ["활성화", "종료", "롱 진입", "활성화"])
+        self.click(app, "지금 예약 종료하고 보고서 받기")
+        self.reserve(app)
+        history = next(tab for tab in app.tabs if tab.label == "선택 전략 판단·체결 내역")
+        self.assertEqual(history.dataframe[0].value["판단"].tolist(), ["활성화", "롱 진입", "활성화"])
         resumed = self.auto_progress(app)
         self.auto_sweep(app, resumed, 103, "long", expect_update=False)
         self.auto_sweep(app, resumed + timedelta(minutes=1), 103, "long")
 
-        history = next(tab for tab in app.tabs if tab.label == "AI 자동매매 내역")
-        self.assertEqual(history.dataframe[0].value["판단"].tolist(), ["롱 종료", "활성화", "종료", "롱 진입", "활성화"])
+        history = next(tab for tab in app.tabs if tab.label == "선택 전략 판단·체결 내역")
+        self.assertEqual(history.dataframe[0].value["판단"].tolist(), ["롱 종료", "활성화", "롱 진입", "활성화"])
         details = next(expander for expander in history.expander if expander.label == "체결 상세")
         self.assertEqual(details.dataframe[0].value["구분"].tolist(), ["롱 종료", "롱 진입"])
 
@@ -525,18 +582,18 @@ class DashboardTests(unittest.TestCase):
             app = self.app()
             self.login(app, USER_EMAIL, "initial-password")
             self.select_mode(app, "자동매매")
-            strategy = next(box for box in app.selectbox if box.label == "자동매매 전략 선택")
+            strategy = app.multiselect(key="cloud-comparison-strategies")
             self.assertIn("완전 자동 매매 (AI 에이전트)", strategy.options)
-            strategy.select("llm").run()
-            self.assertFalse(app.select_slider)
-            self.assertTrue(next(button for button in app.button if button.label == "자동 모의매매 시작").proto.disabled)
+            strategy.set_value(["llm"]).run()
+            self.assertFalse(any(slider.label.startswith("예약") for slider in app.select_slider))
+            self.assertTrue(app.button(key="cloud-comparison-reserve").proto.disabled)
             config.return_value = ("fake-test-key", "gpt-4.1-mini")
             with patch("llm_strategy.urlopen") as api:
                 app.run()
-                self.click(app, "자동 모의매매 시작")
+                self.click(app, "자동매매 예약")
                 api.assert_not_called()
-            self.assertNotIn("과거 시세로 검증하기", [button.label for button in app.button])
-            history = next(tab for tab in app.tabs if tab.label == "AI 자동매매 내역")
+            self.assertNotIn("완전 자동 매매 (AI 에이전트)", app.selectbox(key="backtest-strategy").options)
+            history = next(tab for tab in app.tabs if tab.label == "선택 전략 판단·체결 내역")
             self.assertEqual(history.dataframe[0].value["판단"].tolist(), ["활성화"])
 
             with (patch("auto_report.openai_settings", return_value=("fake-test-key", "test-model")),
@@ -552,12 +609,30 @@ class DashboardTests(unittest.TestCase):
             self.assertTrue(any("평가자산" in table.value["지표"].tolist()
                                 for table in report.dataframe if "지표" in table.value))
             self.assertTrue(any(item.value == "아직 종료된 거래가 없습니다." for item in report.text))
-            self.assertEqual(report.get("download_button")[0].proto.label, "보고서 다운로드 (.md)")
+            self.assertEqual(report.get("download_button")[0].proto.label, "전체 전략 보고서 다운로드 (.html)")
             with patch("auto_report.openai_settings", return_value=("", "test-model")):
                 self.click(app, "AI 자동매매 보고서 작성")
             report = next(item for item in app.expander if item.label == "AI 자동매매 보고서")
             self.assertTrue(report.dataframe)
             self.assertTrue(any("OpenAI API 키" in item.value for item in report.info))
+
+    def test_live_report_download_includes_all_market_strategies(self):
+        app = self.app()
+        self.login(app, USER_EMAIL, "initial-password")
+        self.select_mode(app, "자동매매")
+        self.reserve(app, "bollinger", "sma20")
+        with patch("auto_report.openai_settings", return_value=("", "test-model")):
+            self.click(app, "자동매매 보고서 작성")
+        market, reports, html, filename = app.session_state["latest-auto-report"]
+        self.assertEqual(market, "KRW-BTC")
+        self.assertEqual(set(reports), {"bollinger", "sma20"})
+        self.assertIn("KRW-BTC_전체전략_자동매매_", filename)
+        self.assertTrue(filename.endswith(".html"))
+        self.assertIn("<h2>볼린저 밴드</h2>", html)
+        self.assertIn("<h2>SMA 20</h2>", html)
+        self.assertEqual(html.count("전체 판단 1건"), 2)
+        app.selectbox(key="performance-strategy:KRW-BTC").select("sma20").run()
+        self.assertEqual(app.session_state["latest-auto-report"][3], filename)
 
     def test_admin_can_delete_general_member_with_exact_confirmation(self):
         ordinary_app = self.app()
