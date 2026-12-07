@@ -549,6 +549,38 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(other.read_bytes(), sibling_data)
         self.assertEqual(read_cloud_reports(base, read_cloud_comparison(base)), archive)
 
+    def test_bulk_reset_clears_all_strategies_for_selected_coin(self):
+        app = self.app()
+        self.login(app, USER_EMAIL, "initial-password")
+        self.select_mode(app, "자동매매")
+        app.selectbox(key="cloud-comparison-market").select("KRW-ETH").run()
+        self.reserve(app, "bollinger")
+        self.click(app, "지금 예약 종료하고 보고서 받기")
+        app.selectbox(key="cloud-comparison-market").select("KRW-BTC").run()
+        self.reserve(app, "bollinger", "sma20")
+        self.auto_sweep(app, self.auto_progress(app) + timedelta(minutes=1), 100, "long")
+        app.radio(key="reset-auto-scope:KRW-BTC").set_value("이 코인의 모든 전략").run()
+        reset_key = "reset-auto-account:all:KRW-BTC"
+        self.assertFalse(any(button.key == reset_key for button in app.button))
+        self.click(app, "지금 예약 종료하고 보고서 받기")
+
+        root = Path(app.session_state["account-directory"].name)
+        base = root / "paper.sqlite3"
+        eth_path = root / "paper-auto-KRW-ETH.sqlite3"
+        eth_before = eth_path.read_bytes()
+        reports_before = read_cloud_reports(base, read_cloud_comparison(base))
+        self.assertEqual(len(reports_before), 2)
+        self.assertTrue(app.button(key=reset_key).proto.disabled)
+        app.checkbox(key="reset-auto-account-confirm:all:KRW-BTC").check().run()
+        self.click(app, "모든 전략을 100만 원으로 초기화")
+        self.assertTrue(app.button(key=reset_key).proto.disabled)
+        for filename in ("paper-auto-KRW-BTC.sqlite3", "paper-auto-KRW-BTC-sma20-v1.sqlite3"):
+            with closing(sqlite3.connect(root / filename)) as db:
+                self.assertEqual(db.execute("SELECT cash, units, trades FROM account").fetchone(), (1_000_000, 0, 0))
+                self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='leverage_positions'").fetchone())
+        self.assertEqual(eth_path.read_bytes(), eth_before)
+        self.assertEqual(read_cloud_reports(base, read_cloud_comparison(base)), reports_before)
+
     def test_restart_records_status_and_worker_fill_appears_in_combined_history(self):
         app = self.app()
         self.login(app, USER_EMAIL, "initial-password")

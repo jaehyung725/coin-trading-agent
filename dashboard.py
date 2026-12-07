@@ -1111,31 +1111,46 @@ def auto_performance_data(path, settings, latest_price):
 def show_auto_account_reset(path, settings):
     market = settings["market"]
     strategy = settings["strategy"]
-    confirmation_key = f"reset-auto-account-confirm:{path.name}"
-    if st.session_state.get("reset-auto-account-completed") == path.name:
-        st.session_state.pop("reset-auto-account-completed")
+    completed = st.session_state.pop("reset-auto-account-completed", None)
+    if completed:
+        confirmation_key, count = completed
         st.session_state.pop(confirmation_key, None)
-        st.toast("전략 계좌를 1,000,000원으로 초기화했습니다.")
+        st.toast(f"전략 계좌 {count}개를 각각 1,000,000원으로 초기화했습니다.")
     with st.expander("전략 계좌 초기화"):
-        st.caption(f"대상 {market} · {AUTO_STRATEGIES[strategy]}")
+        scope = st.radio("초기화 범위", ("선택한 전략", "이 코인의 모든 전략"), horizontal=True,
+                         key=f"reset-auto-scope:{market}")
+        all_strategies = scope == "이 코인의 모든 전략"
+        targets = ({name: path.parent / filename for name, filename in strategy_files(market).items()
+                    if (path.parent / filename).is_file()} if all_strategies else {strategy: path})
+        st.caption(f"대상 {market} · " + ", ".join(AUTO_STRATEGIES[name] for name in targets))
         job = read_cloud_comparison(path.parent / "paper.sqlite3")
         if (job and job.report is None and job.market == market
-                and (job.strategies is None or strategy in job.strategies)):
-            st.info("이 전략의 예약이 완료된 뒤 초기화할 수 있습니다. 지금 초기화하려면 먼저 예약을 종료하세요.")
+                and (job.strategies is None or targets.keys() & set(job.strategies))):
+            st.info("대상 전략의 예약이 완료된 뒤 초기화할 수 있습니다. 지금 초기화하려면 먼저 예약을 종료하세요.")
             return
-        st.write("가상 자금을 1,000,000원으로 되돌리고 포지션, 체결·판단 기록, 누적 수익률을 지웁니다. "
+        st.write(f"전략 계좌 {len(targets)}개의 가상 자금을 각각 1,000,000원으로 되돌리고 "
+                 "포지션, 체결·판단 기록, 누적 수익률을 지웁니다. "
                  "완료된 예약 보고서는 보관됩니다.")
-        confirmed = st.checkbox("이 계좌의 초기화에 동의합니다.", key=confirmation_key)
-        if st.button("100만 원으로 초기화", key=f"reset-auto-account:{path.name}", disabled=not confirmed):
+        scope_key = f"all:{market}" if all_strategies else path.name
+        confirmation_key = f"reset-auto-account-confirm:{scope_key}"
+        confirmed = st.checkbox("선택한 범위의 계좌 초기화에 동의합니다.", key=confirmation_key)
+        label = "모든 전략을 100만 원으로 초기화" if all_strategies else "100만 원으로 초기화"
+        if st.button(label, key=f"reset-auto-account:{scope_key}", disabled=not confirmed):
             with TemporaryDirectory(dir=path.parent) as directory:
-                replacement = Path(directory) / path.name
-                with closing(sqlite3.connect(replacement)) as db, db:
-                    fresh = strategy_settings(market, strategy, settings)
-                    initialize_account(db, fresh, fresh["cash"])
-                replacement.replace(path)
+                replacements = {}
+                for name, target in targets.items():
+                    account, _, _ = read_account(target)
+                    saved = json.loads(account["settings"])
+                    fresh = strategy_settings(market, name, saved)
+                    replacement = Path(directory) / target.name
+                    with closing(sqlite3.connect(replacement)) as db, db:
+                        initialize_account(db, fresh, fresh["cash"])
+                    replacements[target] = replacement
+                for target, replacement in replacements.items():
+                    replacement.replace(target)
             st.session_state.pop("market-chart-snapshot", None)
             st.session_state.pop("latest-auto-report", None)
-            st.session_state["reset-auto-account-completed"] = path.name
+            st.session_state["reset-auto-account-completed"] = (confirmation_key, len(targets))
             st.rerun(scope="app")
 
 
