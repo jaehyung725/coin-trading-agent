@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>코인 모의매매 발표 리모컨</title>
-  <link rel="stylesheet" href="deck-remote.css">
-  <script src="deck-remote.js" defer></script>
+  <link rel="stylesheet" href="deck-remote.css?v=2">
+  <script src="deck-remote.js?v=2" defer></script>
 </head>
 <body class="coin-remote-page">
   <main class="phone-remote">
@@ -30,6 +30,14 @@
       </div>
       <label for="remote-slides">슬라이드 바로가기</label>
       <select id="remote-slides"></select>
+      <div id="remote-capture-tools" hidden>
+        <div id="remote-capture-choice" hidden>
+          <label for="remote-capture-select">볼 캡처 선택</label>
+          <select id="remote-capture-select"></select>
+        </div>
+        <button type="button" id="remote-zoom-open">캡처 크게 보기</button>
+        <button type="button" id="remote-zoom-close" hidden>확대 닫기</button>
+      </div>
       <button type="button" id="remote-disconnect">연결 해제</button>
     </section>
   </main>

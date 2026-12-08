@@ -109,6 +109,14 @@
           const { total } = deck.state();
           if (message.index >= 0 && message.index < total) deck.go(message.index);
         }
+        if (message.action === "zoom" && Number.isInteger(message.index)) {
+          const { captureCount } = deck.state();
+          if (message.index >= 0 && message.index < captureCount) {
+            if (dialog.open) dialog.close();
+            deck.zoomCapture(message.index);
+          }
+        }
+        if (message.action === "unzoom") deck.closeCapture();
         sendState();
       });
       const disconnected = () => {
@@ -205,7 +213,13 @@
     const menu = byId("remote-slides");
     const previous = byId("remote-previous");
     const next = byId("remote-next");
+    const captureTools = byId("remote-capture-tools");
+    const captureChoice = byId("remote-capture-choice");
+    const captureMenu = byId("remote-capture-select");
+    const zoomOpen = byId("remote-zoom-open");
+    const zoomClose = byId("remote-zoom-close");
     let generation = 0;
+    let capturePage, lastCaptureCount;
     let peer, conn, timer;
 
     function reset(message) {
@@ -218,6 +232,8 @@
       form.hidden = false;
       byId("remote-connect").disabled = false;
       controls.hidden = true;
+      capturePage = undefined;
+      lastCaptureCount = undefined;
       status.textContent = message;
     }
 
@@ -240,6 +256,20 @@
       title.textContent = titles[index];
       previous.disabled = index === 0;
       next.disabled = index === total - 1;
+      const count = Number.isInteger(message.captureCount) &&
+        message.captureCount >= 0 && message.captureCount <= 8 ? message.captureCount : 0;
+      if (capturePage !== index || lastCaptureCount !== count) {
+        captureMenu.replaceChildren(...Array.from({ length: count }, (_, slot) => new Option("캡처 " + (slot + 1), slot)));
+        capturePage = index;
+        lastCaptureCount = count;
+      }
+      const zoomed = Number.isInteger(message.zoomIndex) && message.zoomIndex >= 0 && message.zoomIndex < count;
+      if (zoomed) captureMenu.value = String(message.zoomIndex);
+      captureTools.hidden = count === 0;
+      captureChoice.hidden = count < 2;
+      zoomOpen.textContent = zoomed && count > 1 ? "선택한 캡처 크게 보기" : "캡처 크게 보기";
+      zoomOpen.hidden = zoomed && count < 2;
+      zoomClose.hidden = !zoomed;
     }
 
     async function connect() {
@@ -296,6 +326,8 @@
     previous.addEventListener("click", () => command("previous"));
     next.addEventListener("click", () => command("next"));
     menu.addEventListener("change", () => command("goto", Number(menu.value)));
+    zoomOpen.addEventListener("click", () => command("zoom", Number(captureMenu.value)));
+    zoomClose.addEventListener("click", () => command("unzoom"));
     byId("remote-disconnect").addEventListener("click", () => reset("연결을 해제했습니다."));
     window.addEventListener("pagehide", () => reset(""));
     if (/^[0-9a-f]{16}$/i.test(location.hash.slice(1))) {

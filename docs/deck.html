@@ -286,7 +286,7 @@ button:focus-visible, a:focus-visible { outline-color: #087c65; }
   .shots figure img { max-height: 106mm; }
 }
 </style>
-<link rel="stylesheet" href="deck-remote.css">
+<link rel="stylesheet" href="deck-remote.css?v=2">
 <div class="frame">
 <header><strong>코인 모의매매</strong><div class="top-tools">
 <button type="button" id="menu-toggle" aria-expanded="false" aria-controls="page-menu">목차</button>
@@ -366,7 +366,7 @@ button:focus-visible, a:focus-visible { outline-color: #087c65; }
 </main>
 <div id="progress" aria-hidden="true"><span></span></div><footer><span id="status" class="status" aria-live="polite"></span><span class="help">← → 이동 · O 목차 · N 대본 · F 전체 화면</span><div class="controls"><button id="prev" type="button">이전</button><button id="next" type="button">다음</button></div></footer>
 </div>
-<dialog id="zoom" aria-label="캡처 확대"><button class="close" type="button">닫기</button><img alt=""></dialog>
+<dialog id="zoom" class="deck-capture" aria-label="캡처 확대"><button class="close" type="button">닫기</button><img alt=""></dialog>
 <dialog id="remote-host" aria-labelledby="remote-host-title">
   <h2 id="remote-host-title">휴대폰으로 슬라이드 넘기기</h2>
   <p id="remote-host-status" role="status"></p>
@@ -423,8 +423,30 @@ function toggleFullscreen(){
 }
 document.querySelector("#fullscreen").onclick=toggleFullscreen;
 let current=0;
+let zoomIndex=null;
+function currentCaptures(){
+  return [...slides[current].querySelectorAll("figure img")];
+}
+function showCapture(index){
+  const image=currentCaptures()[index];
+  if(!image) return;
+  large.src=image.src;
+  large.alt=image.alt;
+  zoomIndex=index;
+  if(!zoom.open) zoom.showModal();
+  document.dispatchEvent(new Event("coin-deck-slide"));
+}
+function closeCapture(){
+  if(zoom.open) zoom.close();
+}
+zoom.addEventListener("close",()=>{
+  if(!zoom.open) zoomIndex=null;
+  document.dispatchEvent(new Event("coin-deck-slide"));
+});
 function show(index){
-  current=Math.max(0,Math.min(slides.length-1,index));
+  const nextIndex=Math.max(0,Math.min(slides.length-1,index));
+  if(nextIndex!==current) closeCapture();
+  current=nextIndex;
   slides.forEach((slide,i)=>slide.hidden=i!==current);
   status.textContent=`${current+1} / ${slides.length}`;
   prev.disabled=current===0; next.disabled=current===slides.length-1;
@@ -438,11 +460,11 @@ function show(index){
 }
 prev.onclick=()=>show(current-1);
 next.onclick=()=>show(current+1);
-zoom.querySelector("button").onclick=()=>zoom.close();
+zoom.querySelector("button").onclick=closeCapture;
 document.querySelectorAll("figure button").forEach(button=>{
   const image=button.querySelector("img");
   button.setAttribute("aria-label","확대: "+image.alt);
-  button.onclick=()=>{large.src=image.src;large.alt=image.alt;zoom.showModal();};
+  button.onclick=()=>showCapture(currentCaptures().indexOf(image));
 });
 document.addEventListener("keydown",event=>{
   if(zoom.open||document.querySelector("#remote-host").open||event.altKey||event.ctrlKey||event.metaKey) return;
@@ -456,10 +478,18 @@ function readPage(){const n=Number(location.hash.slice(1));show(Number.isInteger
 window.addEventListener("hashchange",readPage);
 readPage();
 window.coinDeckController = Object.freeze({
-  state: () => ({ index: current, total: slides.length, titles }),
+  state: () => ({
+    index: current,
+    total: slides.length,
+    titles,
+    captureCount: currentCaptures().length,
+    zoomIndex: zoom.open ? zoomIndex : null,
+  }),
+  zoomCapture: showCapture,
+  closeCapture,
   move: delta => show(current + delta),
   go: index => show(index),
 });
 </script>
-<script src="deck-remote.js" defer></script>
+<script src="deck-remote.js?v=2" defer></script>
 </html>
