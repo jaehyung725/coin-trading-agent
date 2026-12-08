@@ -9,10 +9,10 @@ from agent import contiguous, history_size, recent_candles, record_hourly_return
 from leveraged_paper import leverage_in_transaction
 from llm_strategy import ANALYSIS_INTERVAL, LLM_STRATEGY, chart_decision
 from operation_logs import operation_logger
-from strategies import ENTRY_PERCENTAGES, LEVERAGE_LEVELS, STRATEGIES, indicator_series
+from strategies import ENTRY_PERCENTAGES, LEVERAGE_VALUES, STRATEGIES, indicator_series
 
 
-DEFAULT_LEVERAGE = LEVERAGE_LEVELS["Light"]
+DEFAULT_LEVERAGE = 2
 LEGACY_ENTRY_PERCENT = 5
 STOP = 0.005
 TARGET = 0.01
@@ -141,7 +141,7 @@ def rapid_tick(db, settings, *, now, candle_loader=recent_candles):
             elif not llm:
                 reason = "열린 포지션을 유지합니다."
         elif direction is not None and cash > 0:
-            if leverage not in LEVERAGE_LEVELS.values():
+            if leverage not in LEVERAGE_VALUES:
                 raise ValueError("Unsupported automatic trading leverage")
             if entry_percent not in (*ENTRY_PERCENTAGES, LEGACY_ENTRY_PERCENT):
                 raise ValueError("Unsupported automatic trading allocation")

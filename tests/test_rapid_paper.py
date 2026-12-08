@@ -45,7 +45,7 @@ class RapidTests(unittest.TestCase):
             self.assertIn("RSI 14", data["hourly_indicators"])
             self.assertIsNone(data["position"])
             decision = json.dumps({"action": "long", "reason": "테스트 상승 신호",
-                                   "leverage": 10, "entry_percent": 40})
+                                   "leverage": 7, "entry_percent": 30})
             return io.BytesIO(json.dumps({"status": "completed", "output": [
                 {"type": "message", "content": [{"type": "output_text", "text": decision}]}
             ]}).encode())
@@ -59,10 +59,10 @@ class RapidTests(unittest.TestCase):
             api.assert_not_called()
             rapid_tick(db, settings, now=NOW, candle_loader=market)
             rapid_tick(db, settings, now=NOW, candle_loader=market)
-            self.assertEqual(db.execute("SELECT leverage, source FROM leverage_positions").fetchone(), (10, "auto"))
-            self.assertAlmostEqual(db.execute("SELECT cash FROM account").fetchone()[0], 60_000)
+            self.assertEqual(db.execute("SELECT leverage, source FROM leverage_positions").fetchone(), (7, "auto"))
+            self.assertAlmostEqual(db.execute("SELECT cash FROM account").fetchone()[0], 70_000)
             self.assertEqual(db.execute("SELECT reason FROM auto_decision").fetchone()[0],
-                             "레버리지 10배 · 가용 현금 40% · 테스트 상승 신호")
+                             "레버리지 7배 · 가용 현금 30% · 테스트 상승 신호")
             mark = 99
             rapid_tick(db, settings, now=NOW + timedelta(minutes=1), candle_loader=market)
             self.assertEqual(db.execute("SELECT status FROM leverage_positions").fetchone()[0], "롱 종료")
@@ -103,6 +103,25 @@ class RapidTests(unittest.TestCase):
                 self.assertEqual((leverage, source), (2, "auto"))
                 self.assertAlmostEqual(margin * (1 + leverage * SETTINGS["fee"]), 5000)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM auto_run_log").fetchone()[0], 1)
+
+    def test_rule_based_sizing_boundaries_and_invalid_values(self):
+        loader = prices(1, 1, 100)
+        for leverage, percent in ((1, 10), (20, 100), (0, 10), (21, 10), (7, 0), (7, 15), (7, 110)):
+            with self.subTest(leverage=leverage, percent=percent), closing(sqlite3.connect(":memory:")) as db:
+                settings = {**SETTINGS, "rapid_leverage": leverage, "rapid_entry_percent": percent}
+                with db:
+                    initialize_account(db, settings, settings["cash"])
+                if (leverage, percent) in ((1, 10), (20, 100)):
+                    rapid_tick(db, settings, now=NOW, candle_loader=loader)
+                    self.assertEqual(db.execute("SELECT leverage FROM leverage_positions").fetchone()[0], leverage)
+                    self.assertAlmostEqual(db.execute("SELECT cash FROM account").fetchone()[0],
+                                           settings["cash"] * (1 - percent / 100))
+                else:
+                    with self.assertRaisesRegex(ValueError, "Unsupported automatic trading"):
+                        rapid_tick(db, settings, now=NOW, candle_loader=loader)
+                    self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master "
+                                                 "WHERE name='leverage_positions'").fetchone())
+                    self.assertEqual(db.execute("SELECT cash FROM account").fetchone()[0], settings["cash"])
 
     def test_next_minute_closes_position_after_adverse_price(self):
         with closing(sqlite3.connect(":memory:")) as db:

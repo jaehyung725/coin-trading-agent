@@ -28,7 +28,8 @@ from theme_picker import render_theme_picker
 from auto_runner import finish_cloud_comparison, set_auto_enabled
 from llm_strategy import AUTO_STRATEGIES, LLM_STRATEGY, openai_settings
 from rapid_paper import activate_rapid_strategy, DEFAULT_LEVERAGE
-from strategies import ENTRY_PERCENTAGES, LEVERAGE_LEVELS, STRATEGIES, STRATEGY_VERSION, indicator_series
+from strategies import (DEFAULT_ENTRY_PERCENT, ENTRY_PERCENTAGES, LEVERAGE_VALUES, STRATEGIES, STRATEGY_VERSION,
+                        indicator_series)
 from price_colors import NEGATIVE, NEUTRAL, POSITIVE, direction_color
 from auto_report import auto_reports_html, build_auto_report, interpret_report, report_breakdown, report_metrics
 from cloud_comparison import ComparisonReport, read_active_comparisons, read_cloud_reports, schedule_cloud_comparison
@@ -996,7 +997,7 @@ def show_auto_backtest(args, sizing):
     leverage = sizing["rapid_leverage"]
     entry_percent = sizing["rapid_entry_percent"]
     if entry_percent not in ENTRY_PERCENTAGES:
-        entry_percent = ENTRY_PERCENTAGES[0]
+        entry_percent = DEFAULT_ENTRY_PERCENT
     args.allocation = entry_percent / 100
     parameters = (leverage, args.allocation, args.cash, args.fee, args.slippage)
     with st.expander("과거 차트로 수익률 계산해 보기"):
@@ -1069,13 +1070,13 @@ def show_backtest_settings(settings):
     strategy = st.selectbox("매매 전략 선택", tuple(STRATEGIES), format_func=STRATEGIES.__getitem__,
                             key="backtest-strategy")
     st.session_state["selected-backtest-strategy"] = strategy
-    level = st.select_slider("레버리지", options=("현물", *LEVERAGE_LEVELS), value="현물",
-                            format_func=lambda name: f"{name} · {LEVERAGE_LEVELS[name]}배"
-                            if name in LEVERAGE_LEVELS else name, key="backtest-leverage")
-    entry_percent = st.select_slider("가용 현금 사용 비율", ENTRY_PERCENTAGES, value=ENTRY_PERCENTAGES[0],
+    leverage = st.select_slider("레버리지", options=(0, *LEVERAGE_VALUES), value=0,
+                               format_func=lambda value: f"{value}배" if value else "현물",
+                               key="backtest-leverage")
+    entry_percent = st.select_slider("가용 현금 사용 비율", ENTRY_PERCENTAGES, value=DEFAULT_ENTRY_PERCENT,
                                     format_func=lambda percent: f"{percent}%", key="backtest-cash-percent")
     args = SimpleNamespace(ml_threshold=None, **strategy_settings(settings["market"], strategy, settings))
-    show_auto_backtest(args, {"rapid_leverage": LEVERAGE_LEVELS.get(level), "rapid_entry_percent": entry_percent})
+    show_auto_backtest(args, {"rapid_leverage": leverage or None, "rapid_entry_percent": entry_percent})
 
 
 def start_reserved_strategies(base, market, strategies, sizing, settings, started_at):
@@ -1597,10 +1598,10 @@ def show_cloud_comparison(path, settings, local_report=None):
     sizing = {}
     if any(strategy != LLM_STRATEGY for strategy in strategies):
         leverage_col, cash_col = st.columns(2)
-        leverage = leverage_col.select_slider("예약 레버리지", tuple(LEVERAGE_LEVELS.values()),
+        leverage = leverage_col.select_slider("예약 레버리지", LEVERAGE_VALUES,
                                               value=DEFAULT_LEVERAGE, format_func=lambda value: f"{value}배",
                                               key="cloud-comparison-leverage")
-        percent = cash_col.select_slider("예약 가용 현금 사용 비율", ENTRY_PERCENTAGES, value=ENTRY_PERCENTAGES[0],
+        percent = cash_col.select_slider("예약 가용 현금 사용 비율", ENTRY_PERCENTAGES, value=DEFAULT_ENTRY_PERCENT,
                                          format_func=lambda value: f"{value}%", key="cloud-comparison-cash-percent")
         sizing = {"rapid_leverage": leverage, "rapid_entry_percent": percent}
     missing_key = LLM_STRATEGY in strategies and not openai_settings()[0]

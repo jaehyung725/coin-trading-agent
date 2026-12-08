@@ -10,8 +10,9 @@ STRATEGIES = {
     "macd": "MACD",
 }
 STRATEGY_VERSION = 1
-LEVERAGE_LEVELS = {"Light": 2, "Medium": 5, "High": 10, "Ultra": 20}
-ENTRY_PERCENTAGES = (20, 40, 60, 80, 100)
+LEVERAGE_VALUES = tuple(range(1, 21))
+ENTRY_PERCENTAGES = tuple(range(10, 101, 10))
+DEFAULT_ENTRY_PERCENT = 20
 # Use a fixed warm-up for recursive indicators so live and replay use identical inputs.
 WARMUP = {"sma20": 21, "ema20": 100, "rsi14": 100, "macd": 100}
 

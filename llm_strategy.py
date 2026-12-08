@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-from strategies import ENTRY_PERCENTAGES, LEVERAGE_LEVELS, STRATEGIES, indicator_series
+from strategies import ENTRY_PERCENTAGES, LEVERAGE_VALUES, STRATEGIES, indicator_series
 from operation_logs import operation_logger
 
 
@@ -100,7 +100,7 @@ def request_decision(key, model, data):
                 "type": "object", "additionalProperties": False,
                 "properties": {"action": {"type": "string", "enum": list(ACTIONS)},
                                "reason": {"type": "string"},
-                               "leverage": {"type": "integer", "enum": [0, *LEVERAGE_LEVELS.values()]},
+                               "leverage": {"type": "integer", "enum": [0, *LEVERAGE_VALUES]},
                                "entry_percent": {"type": "integer", "enum": [0, *ENTRY_PERCENTAGES]}},
                 "required": ["action", "reason", "leverage", "entry_percent"],
             },
@@ -114,7 +114,7 @@ def request_decision(key, model, data):
     if type(leverage) is not int or type(entry_percent) is not int:
         raise ValueError("Model sizing must be integral")
     if action in ("long", "short"):
-        sizing_valid = leverage in LEVERAGE_LEVELS.values() and entry_percent in ENTRY_PERCENTAGES
+        sizing_valid = leverage in LEVERAGE_VALUES and entry_percent in ENTRY_PERCENTAGES
     else:
         sizing_valid = leverage == entry_percent == 0
     if action in ACTIONS and reason and sizing_valid:
