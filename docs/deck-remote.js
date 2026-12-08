@@ -1,6 +1,7 @@
 (() => {
   "use strict";
   const label = "coin-deck-remote-v1";
+  const clientVersion = "3";
   const scripts = new Map();
   const byId = id => document.getElementById(id);
   const timedOut = "연결 시간이 초과됐습니다. 두 기기를 같은 Wi-Fi에 연결하고 다시 시도하세요.";
@@ -158,6 +159,7 @@
           if (run !== generation) return;
           window.clearTimeout(startupTimer);
           const url = new URL("remote.html", location.href);
+          url.searchParams.set("v", clientVersion);
           url.hash = code;
           link.value = url.href;
           codeField.textContent = code.match(/.{4}/g).join("-");
@@ -218,6 +220,7 @@
     const captureMenu = byId("remote-capture-select");
     const zoomOpen = byId("remote-zoom-open");
     const zoomClose = byId("remote-zoom-close");
+    const captureStatus = byId("remote-capture-status");
     let generation = 0;
     let capturePage, lastCaptureCount;
     let peer, conn, timer;
@@ -256,8 +259,9 @@
       title.textContent = titles[index];
       previous.disabled = index === 0;
       next.disabled = index === total - 1;
-      const count = Number.isInteger(message.captureCount) &&
-        message.captureCount >= 0 && message.captureCount <= 8 ? message.captureCount : 0;
+      const supportsCapture = Number.isInteger(message.captureCount) &&
+        message.captureCount >= 0 && message.captureCount <= 8;
+      const count = supportsCapture ? message.captureCount : 0;
       if (capturePage !== index || lastCaptureCount !== count) {
         captureMenu.replaceChildren(...Array.from({ length: count }, (_, slot) => new Option("캡처 " + (slot + 1), slot)));
         capturePage = index;
@@ -265,11 +269,16 @@
       }
       const zoomed = Number.isInteger(message.zoomIndex) && message.zoomIndex >= 0 && message.zoomIndex < count;
       if (zoomed) captureMenu.value = String(message.zoomIndex);
-      captureTools.hidden = count === 0;
+      captureTools.hidden = false;
       captureChoice.hidden = count < 2;
       zoomOpen.textContent = zoomed && count > 1 ? "선택한 캡처 크게 보기" : "캡처 크게 보기";
       zoomOpen.hidden = zoomed && count < 2;
+      zoomOpen.disabled = count === 0;
       zoomClose.hidden = !zoomed;
+      captureStatus.hidden = count > 0;
+      captureStatus.textContent = supportsCapture
+        ? "이 장에는 확대할 캡처가 없습니다."
+        : "노트북 발표자료를 새로고침한 뒤 다시 연결해 주세요.";
     }
 
     async function connect() {
