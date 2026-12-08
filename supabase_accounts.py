@@ -228,6 +228,14 @@ def show_auth_page(config, page):
             with st.form(f"auth-{page}", clear_on_submit=True):
                 email = st.text_input("이메일" if signup else "이메일 또는 관리자 아이디")
                 password = st.text_input("비밀번호", type="password")
+                if signup:
+                    st.markdown(
+                        "**개인정보 처리 안내**\n\n"
+                        "입력한 이메일과 비밀번호를 Supabase 인증 서비스에 보내 계정을 만들고 로그인에 사용합니다. "
+                        "이메일은 가입 확인과 비밀번호 재설정에도 사용하며, 비밀번호는 해시로 저장됩니다.\n\n"
+                        "가입 정보는 계정을 유지하는 동안 보관합니다. 로그인 후 **내 계정 → 회원탈퇴**에서 "
+                        "탈퇴를 확정하거나 관리자가 계정을 삭제하면 Supabase 계정과 연결된 모의계좌 기록이 삭제됩니다."
+                    )
                 submit = st.form_submit_button("회원가입" if signup else "로그인", type="primary", width="stretch")
             if submit:
                 identifier = email.strip()

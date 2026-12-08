@@ -1220,6 +1220,12 @@ def show_auto_report(path, settings, latest_price, current_data, panel):
 
     with panel:
         button_label = "AI 자동매매 보고서 작성" if settings["strategy"] == LLM_STRATEGY else "자동매매 보고서 작성"
+        st.caption(
+            "OpenAI API 키가 설정되어 있으면 버튼을 누를 때 기록이 있는 전략별로 AI 평가를 요청합니다. "
+            "OpenAI에 종목·전략명, 보고서 작성 및 판단 시각, 모의매매 성과 집계와 비교 수익률, "
+            "최근 판단 최대 12건의 시각·결과·근거, 손익 영향이 큰 체결 최대 5건의 상세를 전송합니다. "
+            "키가 없으면 AI 평가 없이 보고서를 작성합니다."
+        )
         if st.button(button_label, key=f"report:{path.name}", type="primary"):
             try:
                 with st.spinner("성과를 집계하고 보고서를 작성하는 중입니다…"):

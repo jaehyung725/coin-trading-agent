@@ -236,11 +236,41 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(app.get("vega_lite_chart"))
         self.assertNotIn("현물 매수", [button.label for button in app.button])
         self.click(app, "회원가입")
+        visible = list(app)
+        notice = next(item for item in app.markdown if "개인정보 처리 안내" in item.value)
+        for term in ("이메일과 비밀번호", "Supabase 인증", "계정을 만들고 로그인", "계정을 유지하는 동안 보관",
+                     "회원탈퇴", "삭제됩니다"):
+            self.assertIn(term, notice.value)
+        submit = next(button for button in app.button if button.label == "회원가입")
+        self.assertLess(visible.index(notice), visible.index(submit))
+        self.assertEqual(self.calls, [])
         self.enter(app, **{"이메일": USER_EMAIL, "비밀번호": "initial-password"})
         self.click(app, "회원가입")
         self.assertIn("회원가입이 완료되었습니다.", [item.value for item in app.success])
         self.assertTrue(any("이메일의 확인 링크" in item.value for item in app.info))
         self.assertEqual(self.calls, [("POST", "/auth/v1/signup")])
+
+    def test_rule_based_report_discloses_openai_request_before_click(self):
+        with (patch.dict("os.environ", {"OPENAI_API_KEY": "fake-test-key", "OPENAI_MODEL": "test-model"}),
+              patch("auto_report.response_text", return_value="모의 AI 평가") as api):
+            app = self.app()
+            self.login(app, USER_EMAIL, "initial-password")
+            self.select_mode(app, "자동매매")
+            self.reserve(app, "bollinger", "sma20")
+            visible = list(app)
+            notice = next(item for item in app.caption if "AI 평가를 요청합니다" in item.value)
+            for term in ("OpenAI에", "모의매매 성과 집계", "비교 수익률", "최근 판단", "체결 최대 5건"):
+                self.assertIn(term, notice.value)
+            button = next(button for button in app.button if button.label == "자동매매 보고서 작성")
+            self.assertLess(visible.index(notice), visible.index(button))
+            api.assert_not_called()
+            self.click(app, button.label)
+            self.assertEqual(api.call_count, 2)
+            for call in api.call_args_list:
+                self.assertEqual(call.args[0], "fake-test-key")
+                data = json.loads(call.args[1]["input"])
+                self.assertTrue({"return_pct", "benchmark_return", "recent_decisions", "notable_trades"} <= data.keys())
+                self.assertFalse({"history", "decisions", "trades"} & data.keys())
 
     def test_guest_login_and_return_to_market(self):
         app = self.app()
