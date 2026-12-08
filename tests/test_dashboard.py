@@ -150,7 +150,7 @@ class DashboardTests(unittest.TestCase):
             next(field for field in app.text_input if field.label == label).set_value(value)
 
     def login(self, app, identifier, password):
-        self.click(app, "로그인 / 회원가입")
+        app.button(key="header-login").click().run()
         self.enter(app, **{"이메일 또는 관리자 아이디": identifier, "비밀번호": password})
         self.click(app, "로그인")
 
@@ -199,6 +199,39 @@ class DashboardTests(unittest.TestCase):
             after_logout = self.app()
             self.assertNotIn("login", after_logout.session_state)
 
+    def test_auth_refresh_outage_keeps_public_market_and_recovers_session(self):
+        app = self.app()
+        self.login(app, USER_EMAIL, "initial-password")
+        self.select_mode(app, "수동매매")
+        directory = Path(app.session_state["account-directory"].name)
+        base = directory / "paper.sqlite3"
+        account_before = base.read_bytes()
+        app.session_state["login"]["expires"] = 0
+
+        def unavailable_refresh(config, path, **kwargs):
+            if path == "/auth/v1/token?grant_type=refresh_token":
+                raise auth.SupabaseError()
+            self.fail(f"Unexpected account request during authentication outage: {path}")
+
+        with patch.object(auth, "request", side_effect=unavailable_refresh) as request:
+            app.run()
+            request.assert_called_once()
+            self.assertFalse(app.exception)
+            self.assertTrue(any("공개 시세만 표시" in item.value for item in app.warning))
+            self.assertTrue(any(item.value == "업비트 원화 마켓" for item in app.sidebar.subheader))
+            self.assertTrue(app.get("vega_lite_chart"))
+            self.assertFalse(any(item.label == "매매 방식" for item in app.radio))
+            self.assertFalse(any("모의 매수" in item.label for item in app.button))
+            public_dir = Path(app.session_state["public-market-directory"].name)
+            self.assertNotEqual(public_dir, directory)
+            self.assertEqual(base.read_bytes(), account_before)
+
+        app.button(key="retry-auth").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["login"]["user_id"], USER_ID)
+        self.assertEqual(app.radio(key="market-mode").value, "수동매매")
+        self.assertFalse(public_dir.exists())
+
     def test_chart_stays_visible_and_only_selected_mode_controls_are_shown(self):
         app = self.app()
         self.assertFalse(any(item.label == "매매 방식" for item in app.radio))
@@ -242,7 +275,7 @@ class DashboardTests(unittest.TestCase):
         app = self.app()
         self.assertTrue(app.get("vega_lite_chart"))
         self.assertNotIn("현물 매수", [button.label for button in app.button])
-        self.click(app, "회원가입")
+        app.button(key="header-signup").click().run()
         visible = list(app)
         notice = next(item for item in app.markdown if "개인정보 처리 안내" in item.value)
         for term in ("이메일과 비밀번호", "Supabase 인증", "계정을 만들고 로그인", "계정을 유지하는 동안 보관",
@@ -314,7 +347,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_guest_login_and_return_to_market(self):
         app = self.app()
-        self.click(app, "로그인")
+        app.button(key="header-login").click().run()
         self.assertIn("이메일 또는 관리자 아이디", [field.label for field in app.text_input])
         self.click(app, "모의매매 화면으로")
         self.assertTrue(app.get("vega_lite_chart"))
@@ -396,7 +429,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_recovery_login_and_delete(self):
         app = self.app()
-        self.click(app, "로그인 / 회원가입")
+        app.button(key="header-login").click().run()
         self.click(app, "비밀번호 찾기")
         self.enter(app, **{"가입한 이메일": USER_EMAIL})
         self.click(app, "재설정 코드 받기")

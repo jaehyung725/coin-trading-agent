@@ -663,8 +663,8 @@ def load_krw_tickers():
         return [row for row in json.load(response) if row["market"].startswith("KRW-")]
 
 
-def base_account_path():
-    path = account_directory() / "paper.sqlite3"
+def base_account_path(directory=None):
+    path = (directory if directory is not None else account_directory()) / "paper.sqlite3"
     if not path.exists():
         settings = dict(market="KRW-BTC", minutes=15, period=20, deviations=2,
                         cash=1_000_000, allocation=0.1, fee=0.0005, slippage=0.0005, account_mode="manual")
@@ -673,10 +673,11 @@ def base_account_path():
     return path
 
 
-def market_account_path(market):
+def market_account_path(market, base_path=None):
     if not re.fullmatch(r"KRW-[A-Z0-9]+", market):
         raise ValueError("지원하지 않는 원화 종목입니다.")
-    base_path = base_account_path()
+    if base_path is None:
+        base_path = base_account_path()
     account, _, _ = read_account(base_path)
     settings = json.loads(account["settings"])
     if settings["market"] == market:
@@ -1688,16 +1689,6 @@ def show_account(path, config, *, guest, mode):
         raise
 
 
-def show_guest_actions():
-    with st.container(border=True):
-        st.subheader("모의매매 시작")
-        st.write("시세와 차트는 누구나 볼 수 있습니다. 로그인하면 가상 자금으로 주문하고 거래 내역을 저장할 수 있습니다.")
-        if st.button("로그인", type="primary", width="stretch", key="guest-login"):
-            navigate("login")
-        if st.button("회원가입", width="stretch", key="guest-signup"):
-            navigate("signup")
-
-
 def render_account(path, *, guest, mode):
     if not path.is_file():
         st.info("계좌 파일이 없습니다. 모의매매 에이전트를 한 번 실행해 기본 계좌를 만드세요.")
@@ -1774,7 +1765,7 @@ def render_account(path, *, guest, mode):
         if mode == "자동매매":
             performance_panel = st.container(key="auto-live-performance")
             performance_panel.subheader("자동매매 실시간 성과")
-        if guest or mode is not None:
+        if mode is not None:
             chart_panel, order_panel = st.columns([7, 3], gap="medium")
         else:
             chart_panel = workspace
@@ -1848,8 +1839,6 @@ def render_account(path, *, guest, mode):
         st.link_button("업비트에서 차트 보기", f"https://upbit.com/exchange?code=CRIX.UPBIT.{base}-{symbol}")
 
     if guest:
-        with order_panel:
-            show_guest_actions()
         return
 
     if mode == "자동매매":
@@ -1988,6 +1977,20 @@ def select_account():
     return path
 
 
+def select_market_during_auth_outage():
+    directory = st.session_state.get("public-market-directory")
+    if directory is None:
+        directory = TemporaryDirectory(prefix="paper-public-market-")
+        st.session_state["public-market-directory"] = directory
+    base_path = base_account_path(Path(directory.name))
+    market = st.session_state.pop("next-market", st.session_state.get("active-market", DEFAULT_MARKET))
+    try:
+        return market_account_path(market, base_path)
+    except (sqlite3.Error, ValueError, TypeError):
+        st.session_state["market-error"] = "선택한 종목을 열 수 없어 기본 종목을 표시합니다."
+        return base_path
+
+
 if __name__ == "__main__":
     st.set_page_config(page_title="코인 모의매매", layout="wide", initial_sidebar_state="auto")
     if "dashboard-log-started" not in st.session_state:
@@ -2001,18 +2004,26 @@ if __name__ == "__main__":
         render_theme_picker(key="dashboard-theme")
     config = load_config()
     login = None
+    auth_unavailable = False
     if config is not None:
         restore_browser_login()
         try:
             login = current_login(config)
         except SupabaseError:
-            st.error("로그인 서버에 연결하지 못했습니다. 잠시 후 새로고침해 주세요.")
-            st.stop()
+            auth_unavailable = True
+            st.warning("로그인 서버에 연결하지 못해 공개 시세만 표시합니다.")
+            st.button("연결 다시 확인", key="retry-auth")
+    if not auth_unavailable:
+        public_directory = st.session_state.pop("public-market-directory", None)
+        if public_directory is not None:
+            public_directory.cleanup()
     notice = st.session_state.pop("auth-notice", None)
     if notice:
         st.success(notice)
     page = st.session_state.get("auth-page", "market")
-    if login is None:
+    if auth_unavailable:
+        path = select_market_during_auth_outage()
+    elif login is None:
         if page in ("login", "signup", "recover"):
             show_auth_page(config, page)
             st.stop()
@@ -2069,6 +2080,11 @@ if __name__ == "__main__":
                                      horizontal=True, key="market-mode", label_visibility="collapsed")
             st.session_state["selected-market-mode"] = selected_mode
             mode = None if selected_mode == "시세 보기" else selected_mode
-        elif st.button("로그인 / 회원가입", key="header-login"):
-            navigate("login")
+        elif not auth_unavailable:
+            st.caption("로그인하면 가상 자금으로 주문하고 거래 내역을 저장할 수 있습니다.")
+            signup, signin = st.columns(2)
+            if signup.button("회원가입", type="primary", key="header-signup", width="stretch"):
+                navigate("signup")
+            if signin.button("로그인", key="header-login", width="stretch"):
+                navigate("login")
     show_account(path, config, guest=login is None, mode=mode)
