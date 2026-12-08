@@ -289,7 +289,7 @@ def show_auth_page(config, page):
 
 
 def show_signup_confirmation(config, email):
-    st.info(f"{email}로 발송된 인증 코드를 입력해 주세요. 메일이 보이지 않으면 스팸함을 확인해 주세요.")
+    st.info(f"{email}로 발송된 인증 코드를 입력해 주세요.")
     with st.form("signup-confirmation", clear_on_submit=True):
         code = st.text_input("메일로 받은 인증 코드", type="password").strip()
         confirm = st.form_submit_button("인증하고 가입 완료", type="primary", width="stretch")
@@ -307,8 +307,10 @@ def show_signup_confirmation(config, email):
             except SupabaseError as error:
                 if error.code == "otp_expired" or error.status in (400, 403, 422):
                     st.error("코드가 올바르지 않거나 만료되었습니다. 다시 입력하거나 새 코드를 받아 주세요.")
-                else:
+                elif error.status == 429:
                     show_auth_error(error)
+                else:
+                    st.error("인증 코드를 확인하지 못했습니다. 잠시 후 같은 코드로 다시 시도해 주세요.")
     resend, edit = st.columns(2)
     if resend.button("코드 다시 받기"):
         try:
@@ -319,6 +321,9 @@ def show_signup_confirmation(config, email):
     if edit.button("이메일 다시 입력"):
         st.session_state.pop("signup-email", None)
         navigate("signup")
+    with st.expander("인증 코드 메일을 받지 못했나요?"):
+        st.write("스팸함과 위에 표시된 이메일 주소를 확인해 주세요. 다시 받았다면 가장 최근 메일의 코드를 입력하세요.")
+        st.write("새 메일에도 확인 링크만 있고 숫자 코드가 없다면, 앱 관리자에게 가입 확인 메일 설정을 문의해 주세요.")
 
 
 def show_recovery(config):

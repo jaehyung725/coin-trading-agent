@@ -8,16 +8,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import URLError
 from uuid import UUID
 
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import agent
 import supabase_accounts as auth
 from auto_runner import process_snapshot
-from cloud_comparison import read_active_comparisons, read_cloud_reports
+from cloud_comparison import archive_report, read_active_comparisons, read_cloud_reports
 from dashboard import account_performance, trade_source
 from price_colors import NEGATIVE, POSITIVE, direction_color
+from scheduled_comparison import KST
 
 ROOT = Path(__file__).resolve().parents[1]
 USER_ID = str(UUID(int=1))
@@ -271,7 +274,7 @@ class DashboardTests(unittest.TestCase):
         self.select_mode(app, "자동매매")
         self.assertEqual(app.selectbox(key="backtest-strategy").value, "rsi14")
 
-    def test_guest_can_view_market_and_sign_up_directly(self):
+    def test_guest_can_sign_up_and_restore_first_market_order(self):
         app = self.app()
         self.assertTrue(app.get("vega_lite_chart"))
         self.assertNotIn("현물 매수", [button.label for button in app.button])
@@ -294,6 +297,22 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("회원가입이 완료되었습니다.", [item.value for item in app.success])
         self.assertEqual(app.session_state["login"]["email"], USER_EMAIL)
         self.assertTrue(app.get("vega_lite_chart"))
+        self.select_mode(app, "수동매매")
+        next(field for field in app.selectbox if field.label == "입력 단위").select("percent").run()
+        next(field for field in app.number_input if field.label == "가용 현금 비율 (%)").set_value(10).run()
+        self.click(app, "모의 매수 체결")
+
+        handle = app.session_state["browser-login"]
+        with patch.object(auth, "_browser_session", return_value=SimpleNamespace(handle=handle)):
+            reloaded = self.app()
+        self.select_mode(reloaded, "수동매매")
+        base = Path(reloaded.session_state["account-directory"].name) / "paper.sqlite3"
+        with closing(sqlite3.connect(base)) as db:
+            cash, units, trades = db.execute("SELECT cash, units, trades FROM account").fetchone()
+            self.assertAlmostEqual(cash, 900_000)
+            self.assertGreater(units, 0)
+            self.assertEqual(trades, 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM fills").fetchone()[0], 1)
 
     def test_signup_handles_invalid_code_and_resend_errors(self):
         app = self.app()
@@ -310,6 +329,12 @@ class DashboardTests(unittest.TestCase):
         self.enter(app, **{"메일로 받은 인증 코드": "111111"})
         self.click(app, "인증하고 가입 완료")
         self.assertTrue(any("만료" in item.value for item in app.error))
+        self.assertNotIn("login", app.session_state)
+
+        self.enter(app, **{"메일로 받은 인증 코드": "012345"})
+        with patch.object(auth, "request", side_effect=auth.SupabaseError(503)):
+            self.click(app, "인증하고 가입 완료")
+        self.assertTrue(any("같은 코드" in item.value for item in app.error))
         self.assertNotIn("login", app.session_state)
 
         with patch.object(auth, "request", side_effect=auth.SupabaseError(429, "over_email_send_rate_limit")):
@@ -369,6 +394,26 @@ class DashboardTests(unittest.TestCase):
             self.assertTrue(app.get("vega_lite_chart"))
         self.assertNotIn("login", app.session_state)
 
+    def test_market_list_retries_after_upbit_failure(self):
+        st.cache_data.clear()
+        self.addCleanup(st.cache_data.clear)
+        failures = iter((True, False))
+
+        def upbit(url, **kwargs):
+            if "/ticker/all?" in url and next(failures, False):
+                raise URLError("mock Upbit connection failure")
+            return self.upbit(url, **kwargs)
+
+        with patch("urllib.request.urlopen", side_effect=upbit):
+            app = self.app()
+            self.assertTrue(any("원화 마켓 시세를 불러오지 못했습니다" in item.value for item in app.sidebar.warning))
+            self.assertTrue(app.get("vega_lite_chart"))
+            app.button(key="retry-krw-market").click().run()
+            self.assertFalse(app.exception)
+            self.assertFalse(app.sidebar.warning)
+            self.assertTrue(any("2종목" in item.value for item in app.sidebar.caption))
+            self.assertFalse(any(item.key == "retry-krw-market" for item in app.button))
+
     def test_reservation_can_select_market_before_any_strategy_is_enabled(self):
         app = self.app()
         self.login(app, USER_EMAIL, "initial-password")
@@ -401,6 +446,59 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([(report.market, report.status) for report in read_cloud_reports(base)],
                          [("KRW-BTC", "중간 종료")])
         self.assertTrue(app.button(key="cloud-comparison-stop:KRW-ETH"))
+
+    def test_failed_archive_leaves_other_report_available_until_worker_recovers(self):
+        app = self.app()
+        self.login(app, USER_EMAIL, "initial-password")
+        self.select_mode(app, "자동매매")
+        self.reserve(app)
+        app.selectbox(key="cloud-comparison-market").select("KRW-ETH").run()
+        self.reserve(app, "sma20")
+
+        directory = Path(app.session_state["account-directory"].name)
+        base = directory / "paper.sqlite3"
+        cutoff = datetime.now(KST).replace(second=0, microsecond=0) - timedelta(minutes=10)
+        last_check = cutoff - timedelta(minutes=5)
+        with closing(sqlite3.connect(base)) as db, db:
+            db.execute("UPDATE cloud_comparison_jobs SET cutoff=?, started_at=?, last_check=?",
+                       (cutoff.isoformat(), (cutoff - timedelta(hours=1)).isoformat(), last_check.isoformat()))
+        row = self.rows[USER_ID]
+        files = auth.unpack(row["snapshot"])
+        row["snapshot"] = auth.pack({**files, base.name: base.read_bytes()})
+
+        def fail_btc_archive(db, job, *args):
+            if job.market == "KRW-BTC":
+                raise sqlite3.OperationalError("injected archive failure")
+            return archive_report(db, job, *args)
+
+        def unexpected_candle_request(*args, **kwargs):
+            self.fail("Expired reservations must not request candles for new trades")
+
+        def sweep():
+            process_snapshot({}, {"user_id": USER_ID, **self.rows[USER_ID]},
+                             now=datetime.now(KST), candle_loader=unexpected_candle_request)
+
+        with patch("cloud_comparison.archive_report", side_effect=fail_btc_archive):
+            sweep()
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("보고서 저장이 지연" in warning.value for warning in app.warning))
+        self.assertIn(f"KRW-BTC 작업 프로세스 마지막 확인 · {last_check:%m-%d %H:%M:%S} KST",
+                      [item.value for item in app.caption])
+        self.assertEqual(set(read_active_comparisons(base)), {"KRW-BTC"})
+        self.assertEqual([(report.market, report.ended_at) for report in read_cloud_reports(base)], [("KRW-ETH", cutoff)])
+        self.assertTrue(any(button.label == "보고서 다운로드" for button in app.get("download_button")))
+
+        revision = self.rows[USER_ID]["revision"]
+        sweep()
+        self.assertEqual(self.rows[USER_ID]["revision"], revision + 1)
+        sweep()
+        self.assertEqual(self.rows[USER_ID]["revision"], revision + 1)
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertFalse(read_active_comparisons(base))
+        self.assertCountEqual([(report.market, report.ended_at) for report in read_cloud_reports(base)],
+                              [("KRW-BTC", cutoff), ("KRW-ETH", cutoff)])
 
     def test_manual_tabs_keep_order_cancellation_and_cash_controls_working(self):
         app = self.app()
@@ -622,6 +720,11 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(allocation.value, 20)
         self.assertEqual(allocation.options, [f"{n}%" for n in range(10, 101, 10)])
         allocation.set_value(30).run()
+        end_date = app.date_input(key="cloud-comparison-end-date").value
+        end_time = app.time_input(key="cloud-comparison-end-time").value
+        self.assertIn(f"예약 조건 · KRW-BTC · {end_date:%Y-%m-%d} {end_time:%H:%M} KST · 볼린저 밴드",
+                      [item.value for item in app.caption])
+        self.assertIn("규칙 기반 전략 · 7배 · 가용 현금 30%", [item.value for item in app.caption])
         self.click(app, "자동매매 예약")
         self.auto_sweep(app, self.auto_progress(app) + timedelta(minutes=1), 100, "short")
         directory = Path(app.session_state["account-directory"].name)

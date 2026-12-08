@@ -723,16 +723,18 @@ def show_krw_market():
     if "market-error" in st.session_state:
         st.error(st.session_state.pop("market-error"))
     query = st.text_input("코인 검색", placeholder="예: 비트코인, BTC").strip().casefold()
-    try:
-        tickers = load_krw_tickers()
-    except (URLError, TimeoutError, ValueError, KeyError, TypeError):
-        st.info("원화 마켓 시세를 불러오지 못했습니다. 1분 후 다시 조회합니다.")
-        return
+    with st.spinner("원화 마켓 시세를 불러오는 중입니다…"):
+        try:
+            tickers = load_krw_tickers()
+        except (URLError, TimeoutError, ValueError, KeyError, TypeError):
+            st.warning("원화 마켓 시세를 불러오지 못했습니다. 1분 후 자동으로 다시 조회합니다.")
+            st.button("시세 다시 불러오기", key="retry-krw-market")
+            return
 
-    try:
-        names = load_krw_market_names()
-    except (URLError, TimeoutError, ValueError, KeyError, TypeError):
-        names = {}
+        try:
+            names = load_krw_market_names()
+        except (URLError, TimeoutError, ValueError, KeyError, TypeError):
+            names = {}
 
     rows = []
     for ticker in sorted(tickers, key=lambda row: row["acc_trade_price_24h"], reverse=True):
@@ -1558,9 +1560,14 @@ def show_comparison_status(path, job, now):
             st.caption("예약 종목의 자동매매를 종료하며, 기존 포지션은 유지합니다.")
         else:
             if now - deadline < timedelta(minutes=3):
-                st.info("마감 시각에 도달했습니다. 작업이 보고서를 저장 중인지 확인하고 있습니다.")
+                st.info("보고서 저장 대기 중입니다.")
             else:
-                st.warning("종료 시각이 지났습니다. 작업 프로세스가 다시 연결되면 보고서가 생성됩니다.")
+                st.warning("보고서 저장이 지연되고 있습니다. 작업 프로세스가 다음 확인 때 다시 시도합니다.")
+            if job.last_check:
+                last = datetime.fromisoformat(job.last_check).astimezone(KST)
+                st.caption(f"{job.market} 작업 프로세스 마지막 확인 · {last:%m-%d %H:%M:%S} KST")
+            else:
+                st.caption(f"{job.market} 작업 프로세스 확인 기록이 아직 없습니다.")
 
 
 def show_cloud_comparison(path, settings, local_report=None):
@@ -1614,6 +1621,11 @@ def show_cloud_comparison(path, settings, local_report=None):
         st.caption("현재 시각 이후로 종료 날짜와 시간을 선택하세요.")
     if market in jobs:
         st.caption("이 코인의 예약이 진행 중입니다. 다른 코인은 추가로 예약할 수 있습니다.")
+    if strategies:
+        strategy_names = ", ".join(AUTO_STRATEGIES[strategy] for strategy in strategies)
+        st.caption(f"예약 조건 · {market} · {cutoff:%Y-%m-%d %H:%M} KST · {strategy_names}")
+        if sizing:
+            st.caption(f"규칙 기반 전략 · {sizing['rapid_leverage']}배 · 가용 현금 {sizing['rapid_entry_percent']}%")
     if st.button("자동매매 예약", key="cloud-comparison-reserve",
                  disabled=market in jobs or not strategies or cutoff <= now or missing_key, type="primary"):
         started_at = datetime.now(KST)
