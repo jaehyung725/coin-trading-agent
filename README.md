@@ -5,7 +5,7 @@
 ## Supabase 설정
 
 1. Supabase 프로젝트의 SQL Editor에서 [계좌 저장 테이블 SQL](supabase/paper_accounts.sql)을 실행합니다.
-2. Authentication에서 이메일 가입을 활성화하고 Site URL에 배포된 Streamlit 앱 주소를 지정합니다. 이메일 확인을 사용하는 경우 확인 링크를 누른 후 앱에서 이메일과 비밀번호로 로그인합니다. 일반 사용자에게 확인 메일을 발송하려면 Supabase의 Custom SMTP를 설정합니다.
+2. Authentication에서 이메일 가입과 **Confirm email**을 활성화하고 아래의 가입 인증 코드 메일 템플릿을 설정합니다. Site URL에는 배포된 Streamlit 앱 주소를 지정합니다.
 3. 로컬에서는 [.streamlit/secrets.example.toml](.streamlit/secrets.example.toml)을 `.streamlit/secrets.toml`로 복사하고 프로젝트 URL, publishable key, secret key를 입력합니다. Streamlit Community Cloud에서는 앱 설정의 **Secrets**에 같은 형식으로 입력합니다. 실제 키는 Git에 올리지 않습니다.
 
 ## 일반 사용자에게 가입 확인 메일 보내기
@@ -15,11 +15,19 @@ Supabase 기본 메일 서비스는 Organization 멤버에게만 발송합니다
 1. Brevo에서 발신 주소를 등록하고 발신 도메인을 인증합니다. **Settings → SMTP & API**에서 SMTP 로그인 값을 확인하고 SMTP 키를 생성합니다. [Brevo SMTP 안내](https://help.brevo.com/hc/en-us/articles/7924908994450-Send-transactional-emails-using-Brevo-SMTP)
 2. Supabase 프로젝트의 Authentication에서 **Custom SMTP**를 켭니다. 발신 이메일에는 Brevo에 등록한 주소를, Host에는 `smtp-relay.brevo.com`을, Port에는 `587`을 입력합니다. Username은 Brevo의 SMTP 로그인 값, Password는 SMTP 키입니다. SMTP 키는 Supabase에 직접 입력합니다.
 3. **Confirm email**을 켜고 **URL Configuration → Site URL**을 사용자가 열 수 있는 앱 주소로 설정합니다. 공개 배포 후에는 실제 Streamlit 주소를 사용합니다.
-4. Supabase Organization에 등록되지 않은 본인 이메일로 앱에서 가입합니다. 확인 메일의 링크를 누른 뒤 로그인해서 초기 잔고 100만 원이 보이는지 확인합니다.
+4. **Authentication → Emails → Confirm sign up**의 제목을 `모의매매 앱 회원가입 인증 코드`로, 본문을 아래와 같이 저장합니다. [Supabase 이메일 템플릿 문서](https://supabase.com/docs/guides/auth/auth-email-templates)
+5. Supabase Organization에 등록되지 않은 본인 이메일로 앱에서 가입합니다. 받은 코드를 회원가입 화면에 입력하면 자동으로 로그인됩니다. 초기 잔고 100만 원이 보이는지 확인합니다.
+
+```html
+<h2>모의매매 앱 회원가입</h2>
+<p>회원가입 화면에 아래 일회용 인증 코드를 입력해 주세요.</p>
+<p><strong>{{ .Token }}</strong></p>
+<p>회원가입을 요청하지 않았다면 이 메일을 무시해 주세요.</p>
+```
 
 ## 비밀번호 찾기와 회원탈퇴
 
-Supabase **Authentication → Emails → Reset password**의 본문을 아래와 같이 저장합니다. 비밀번호 찾기에서 받은 코드를 앱에 입력합니다. 가입 확인 메일 템플릿은 그대로 사용합니다.
+Supabase **Authentication → Emails → Reset password**의 본문을 아래와 같이 저장합니다. 비밀번호 찾기에서 받은 코드를 앱에 입력합니다.
 
 ```html
 <h2>모의매매 앱 비밀번호 재설정</h2>

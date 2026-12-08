@@ -79,9 +79,16 @@ class DashboardTests(unittest.TestCase):
         if path == "/auth/v1/token?grant_type=refresh_token":
             return self.session(data["refresh_token"])
         if path == "/auth/v1/verify":
+            if data.get("type") == "email":
+                if data != {"email": USER_EMAIL, "type": "email", "token": "012345"}:
+                    raise auth.SupabaseError(403, "otp_expired")
+                return self.session(USER_EMAIL)
             if data != {"email": USER_EMAIL, "type": "recovery", "token": "123456"}:
                 raise auth.SupabaseError(403)
             return self.session(USER_EMAIL)
+        if path == "/auth/v1/resend":
+            self.assertEqual(data, {"email": USER_EMAIL, "type": "signup"})
+            return {}
         if path == "/auth/v1/user":
             if method == "GET":
                 return self.users[token].copy()
@@ -246,9 +253,42 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.enter(app, **{"이메일": USER_EMAIL, "비밀번호": "initial-password"})
         self.click(app, "회원가입")
-        self.assertIn("회원가입이 완료되었습니다.", [item.value for item in app.success])
-        self.assertTrue(any("이메일의 확인 링크" in item.value for item in app.info))
+        self.assertTrue(any(USER_EMAIL in item.value for item in app.info))
         self.assertEqual(self.calls, [("POST", "/auth/v1/signup")])
+        self.assertNotIn("login", app.session_state)
+        self.enter(app, **{"메일로 받은 인증 코드": "012345"})
+        self.click(app, "인증하고 가입 완료")
+        self.assertIn("회원가입이 완료되었습니다.", [item.value for item in app.success])
+        self.assertEqual(app.session_state["login"]["email"], USER_EMAIL)
+        self.assertTrue(app.get("vega_lite_chart"))
+
+    def test_signup_handles_invalid_code_and_resend_errors(self):
+        app = self.app()
+        self.click(app, "회원가입")
+        self.enter(app, **{"이메일": USER_EMAIL, "비밀번호": "initial-password"})
+        self.click(app, "회원가입")
+
+        for code in ("", "abc123"):
+            self.enter(app, **{"메일로 받은 인증 코드": code})
+            self.click(app, "인증하고 가입 완료")
+            self.assertTrue(any("숫자 코드" in item.value for item in app.warning))
+        self.assertEqual(self.calls, [("POST", "/auth/v1/signup")])
+
+        self.enter(app, **{"메일로 받은 인증 코드": "111111"})
+        self.click(app, "인증하고 가입 완료")
+        self.assertTrue(any("만료" in item.value for item in app.error))
+        self.assertNotIn("login", app.session_state)
+
+        with patch.object(auth, "request", side_effect=auth.SupabaseError(429, "over_email_send_rate_limit")):
+            self.click(app, "코드 다시 받기")
+        self.assertTrue(any("발송 한도" in item.value for item in app.warning))
+        self.click(app, "코드 다시 받기")
+        self.assertTrue(any("다시 요청" in item.value for item in app.success))
+        self.assertEqual(self.calls[-1], ("POST", "/auth/v1/resend"))
+        self.enter(app, **{"메일로 받은 인증 코드": "012345"})
+        self.click(app, "인증하고 가입 완료")
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["login"]["email"], USER_EMAIL)
 
     def test_rule_based_report_discloses_openai_request_before_click(self):
         with (patch.dict("os.environ", {"OPENAI_API_KEY": "fake-test-key", "OPENAI_MODEL": "test-model"}),

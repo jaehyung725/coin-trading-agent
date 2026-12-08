@@ -188,6 +188,8 @@ def load_config():
 
 def navigate(page):
     st.session_state["auth-page"] = page
+    if page != "signup":
+        st.session_state.pop("signup-email", None)
     if page != "recover":
         st.session_state.pop("recovery-email", None)
         st.session_state.pop("recovery-token", None)
@@ -214,6 +216,14 @@ def password_login(config, email, password):
                    data={"email": email, "password": password})
 
 
+def complete_login(config, payload, notice):
+    clear_session()
+    save_login(payload)
+    remember_login(config)
+    st.session_state["auth-notice"] = notice
+    navigate("market")
+
+
 def show_auth_page(config, page):
     with st.container(horizontal_alignment="center"), st.container(width=420, border=True):
         st.subheader({"login": "로그인", "signup": "회원가입", "recover": "비밀번호 찾기"}[page])
@@ -221,10 +231,12 @@ def show_auth_page(config, page):
             st.error("현재 로그인 서비스를 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.")
         elif page == "recover":
             show_recovery(config)
+        elif page == "signup" and st.session_state.get("signup-email"):
+            show_signup_confirmation(config, st.session_state["signup-email"])
         else:
             signup = page == "signup"
             if signup:
-                st.caption("가입 후 이메일로 받은 확인 링크를 열어 주세요.")
+                st.caption("회원가입을 누르면 입력한 이메일로 일회용 인증 코드를 보내드립니다.")
             with st.form(f"auth-{page}", clear_on_submit=True):
                 email = st.text_input("이메일" if signup else "이메일 또는 관리자 아이디")
                 password = st.text_input("비밀번호", type="password")
@@ -252,32 +264,61 @@ def show_auth_page(config, page):
                             else:
                                 email = ADMIN_EMAIL if identifier.casefold() == "admin" else identifier
                                 payload = password_login(config, email, password)
-                        if payload.get("access_token"):
-                            clear_session()
-                            save_login(payload)
-                            remember_login(config)
-                            st.session_state["auth-notice"] = (
-                                "회원가입이 완료되었습니다." if signup else "로그인되었습니다.")
-                            navigate("market")
                         if signup:
-                            st.success("회원가입이 완료되었습니다.")
-                            st.info("이메일의 확인 링크를 누른 뒤 로그인해 주세요.")
+                            if payload.get("access_token"):
+                                st.error("이메일 인증을 사용할 수 없습니다. 앱 관리자에게 문의해 주세요.")
+                            else:
+                                st.session_state["signup-email"] = identifier
+                                navigate("signup")
+                        elif payload.get("access_token"):
+                            complete_login(config, payload, "로그인되었습니다.")
                         else:
                             show_auth_error(SupabaseError())
                     except SupabaseError as error:
                         show_auth_error(error, signup=signup)
-            if signup and st.button("로그인 화면으로"):
-                navigate("login")
             if not signup:
                 actions = st.columns(2)
                 if actions[0].button("회원가입", width="stretch"):
                     navigate("signup")
                 if actions[1].button("비밀번호 찾기", width="stretch"):
                     navigate("recover")
-        if page == "recover" and st.button("로그인 화면으로"):
+        if page in ("signup", "recover") and st.button("로그인 화면으로"):
             navigate("login")
         if st.button("모의매매 화면으로"):
             navigate("market")
+
+
+def show_signup_confirmation(config, email):
+    st.info(f"{email}로 발송된 인증 코드를 입력해 주세요. 메일이 보이지 않으면 스팸함을 확인해 주세요.")
+    with st.form("signup-confirmation", clear_on_submit=True):
+        code = st.text_input("메일로 받은 인증 코드", type="password").strip()
+        confirm = st.form_submit_button("인증하고 가입 완료", type="primary", width="stretch")
+    if confirm:
+        if not re.fullmatch(r"[0-9]+", code):
+            st.warning("메일로 받은 숫자 코드를 입력해 주세요.")
+        else:
+            try:
+                with st.spinner("인증 코드를 확인 중입니다…"):
+                    payload = request(config, "/auth/v1/verify", method="POST",
+                                      data={"email": email, "type": "email", "token": code})
+                if not payload or not payload.get("access_token"):
+                    raise SupabaseError()
+                complete_login(config, payload, "회원가입이 완료되었습니다.")
+            except SupabaseError as error:
+                if error.code == "otp_expired" or error.status in (400, 403, 422):
+                    st.error("코드가 올바르지 않거나 만료되었습니다. 다시 입력하거나 새 코드를 받아 주세요.")
+                else:
+                    show_auth_error(error)
+    resend, edit = st.columns(2)
+    if resend.button("코드 다시 받기"):
+        try:
+            request(config, "/auth/v1/resend", method="POST", data={"email": email, "type": "signup"})
+            st.success("인증 코드를 다시 요청했습니다. 가장 최근에 받은 메일의 코드를 입력해 주세요.")
+        except SupabaseError as error:
+            show_auth_error(error, signup=True)
+    if edit.button("이메일 다시 입력"):
+        st.session_state.pop("signup-email", None)
+        navigate("signup")
 
 
 def show_recovery(config):
