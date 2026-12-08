@@ -286,11 +286,13 @@ button:focus-visible, a:focus-visible { outline-color: #087c65; }
   .shots figure img { max-height: 106mm; }
 }
 </style>
+<link rel="stylesheet" href="deck-remote.css">
 <div class="frame">
 <header><strong>코인 모의매매</strong><div class="top-tools">
 <button type="button" id="menu-toggle" aria-expanded="false" aria-controls="page-menu">목차</button>
 <button type="button" id="notes-toggle" aria-expanded="false" aria-controls="speaker">대본</button>
 <button type="button" id="fullscreen">전체 화면</button>
+<button type="button" id="remote-toggle" aria-haspopup="dialog">휴대폰 리모컨</button>
 <a href="https://coin-trading-agent-3x8zhxllv2fpfzwc86qifg.streamlit.app/" target="_blank" rel="noopener">공개 앱 ↗</a>
 </div></header>
 <main><nav id="page-menu" class="page-menu" aria-label="슬라이드 바로가기" hidden></nav>
@@ -365,6 +367,21 @@ button:focus-visible, a:focus-visible { outline-color: #087c65; }
 <div id="progress" aria-hidden="true"><span></span></div><footer><span id="status" class="status" aria-live="polite"></span><span class="help">← → 이동 · O 목차 · N 대본 · F 전체 화면</span><div class="controls"><button id="prev" type="button">이전</button><button id="next" type="button">다음</button></div></footer>
 </div>
 <dialog id="zoom" aria-label="캡처 확대"><button class="close" type="button">닫기</button><img alt=""></dialog>
+<dialog id="remote-host" aria-labelledby="remote-host-title">
+  <h2 id="remote-host-title">휴대폰으로 슬라이드 넘기기</h2>
+  <p id="remote-host-status" role="status"></p>
+  <div id="remote-pair-details" hidden>
+    <img id="remote-qr" alt="휴대폰 발표 리모컨 연결 QR 코드" hidden>
+    <p>연결 코드 <strong id="remote-host-code"></strong></p>
+    <label for="remote-host-link">휴대폰 연결 주소</label>
+    <input id="remote-host-link" readonly>
+    <button id="remote-copy-link" type="button">주소 복사</button>
+  </div>
+  <div class="remote-dialog-actions">
+    <button id="remote-stop" type="button" disabled>연결 해제</button>
+    <button id="remote-host-close" type="button">닫기</button>
+  </div>
+</dialog>
 <script>
 const slides=[...document.querySelectorAll(".slide")];
 const status=document.querySelector("#status"),prev=document.querySelector("#prev"),next=document.querySelector("#next"),zoom=document.querySelector("#zoom"),large=zoom.querySelector("img");
@@ -417,6 +434,7 @@ function show(index){
   const hash="#"+(current+1);
   if(location.hash!==hash) history.replaceState(null,"",hash);
   window.scrollTo(0,0);
+  document.dispatchEvent(new Event("coin-deck-slide"));
 }
 prev.onclick=()=>show(current-1);
 next.onclick=()=>show(current+1);
@@ -427,7 +445,7 @@ document.querySelectorAll("figure button").forEach(button=>{
   button.onclick=()=>{large.src=image.src;large.alt=image.alt;zoom.showModal();};
 });
 document.addEventListener("keydown",event=>{
-  if(zoom.open||event.altKey||event.ctrlKey||event.metaKey) return;
+  if(zoom.open||document.querySelector("#remote-host").open||event.altKey||event.ctrlKey||event.metaKey) return;
   if(event.key==="ArrowRight"||event.key==="PageDown") {event.preventDefault();show(current+1);}
   if(event.key==="ArrowLeft"||event.key==="PageUp") {event.preventDefault();show(current-1);}
   if(event.key.toLowerCase()==="f") toggleFullscreen();
@@ -437,5 +455,11 @@ document.addEventListener("keydown",event=>{
 function readPage(){const n=Number(location.hash.slice(1));show(Number.isInteger(n)&&n>0?n-1:0);}
 window.addEventListener("hashchange",readPage);
 readPage();
+window.coinDeckController = Object.freeze({
+  state: () => ({ index: current, total: slides.length, titles }),
+  move: delta => show(current + delta),
+  go: index => show(index),
+});
 </script>
+<script src="deck-remote.js" defer></script>
 </html>

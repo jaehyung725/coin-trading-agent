@@ -1,0 +1,75 @@
+#remote-host {
+  width: min(490px, calc(100vw - 26px));
+  max-height: calc(100dvh - 28px);
+  overflow: auto;
+  padding: 20px;
+  text-align: left;
+}
+#remote-host h2 { margin: 0; color: #172a2c; }
+#remote-host p { margin: 9px 0; color: #395553; }
+#remote-host [hidden], .phone-remote [hidden] { display: none !important; }
+#remote-qr { display: block; width: min(100%, 230px); max-height: none; margin: 8px auto; }
+#remote-host label, .phone-remote label { display: block; font-weight: 700; margin: 8px 0 5px; }
+#remote-host-link {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #bacdc6;
+  border-radius: 8px;
+  padding: 9px;
+  background: #f9fbf9;
+  color: #183731;
+  font-size: .9rem;
+}
+#remote-host button {
+  border: 1px solid #aec9bf;
+  border-radius: 8px;
+  padding: 7px 12px;
+  background: #edf5f0;
+  color: #163c32;
+}
+#remote-copy-link { margin-top: 8px; }
+.remote-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 12px; }
+.remote-dialog-actions button:disabled { opacity: .5; }
+#remote-host-code { color: #006454; letter-spacing: .05em; overflow-wrap: anywhere; }
+.coin-remote-page {
+  min-height: 100vh;
+  margin: 0;
+  color-scheme: light;
+  background: #e7eeea;
+  color: #142e2a;
+  font-family: "Malgun Gothic", system-ui, sans-serif;
+}
+.phone-remote {
+  box-sizing: border-box;
+  width: min(100%, 500px);
+  min-height: 100vh;
+  margin: auto;
+  padding: clamp(20px, 6vw, 34px);
+  background: #f7faf7;
+}
+.phone-remote header { border-bottom: 1px solid #bed4cb; padding-bottom: 12px; }
+.phone-remote h1 { margin: 0; font-size: 2.1rem; letter-spacing: -.045em; }
+.phone-remote p { margin: 12px 0; line-height: 1.45; }
+.phone-remote .remote-brand { margin: 0 0 3px; font-weight: 750; color: #006454; }
+.phone-remote input, .phone-remote select, .phone-remote button {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 46px;
+  font: inherit;
+  color: #163c32;
+  background: #fcfefc;
+  border: 1px solid #aec9bf;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.phone-remote button { font-weight: 700; cursor: pointer; }
+.phone-remote #remote-connect { margin-top: 12px; }
+.phone-remote #remote-connect, .phone-remote #remote-next { background: #006454; color: #fff; }
+.phone-remote button:disabled { opacity: .5; cursor: default; }
+.remote-now { border-radius: 14px; padding: 16px; background: #deeee6; }
+.remote-now p { margin: 0 0 6px; font-weight: 750; }
+.remote-now h2 { margin: 0; font-size: 1.32rem; overflow-wrap: anywhere; }
+.remote-commands { margin: 14px 0 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.remote-commands button { min-height: 68px; }
+#remote-disconnect { margin-top: 18px; }

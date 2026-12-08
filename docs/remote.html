@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>코인 모의매매 발표 리모컨</title>
+  <link rel="stylesheet" href="deck-remote.css">
+  <script src="deck-remote.js" defer></script>
+</head>
+<body class="coin-remote-page">
+  <main class="phone-remote">
+    <header>
+      <p class="remote-brand">코인 모의매매</p>
+      <h1>발표 리모컨</h1>
+    </header>
+    <p id="remote-status" role="status">노트북에서 <strong>휴대폰 리모컨</strong>을 열어 연결 코드를 확인하세요.</p>
+    <form id="remote-form">
+      <label for="remote-code">연결 코드</label>
+      <input id="remote-code" name="code" type="text" maxlength="22" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="예: ab12-cd34-ef56-ab78" required>
+      <button type="submit" id="remote-connect">노트북에 연결</button>
+    </form>
+    <section id="remote-controls" hidden>
+      <div class="remote-now">
+        <p id="remote-page-number" aria-live="polite"></p>
+        <h2 id="remote-slide-title"></h2>
+      </div>
+      <div class="remote-commands">
+        <button type="button" id="remote-previous">← 이전</button>
+        <button type="button" id="remote-next">다음 →</button>
+      </div>
+      <label for="remote-slides">슬라이드 바로가기</label>
+      <select id="remote-slides"></select>
+      <button type="button" id="remote-disconnect">연결 해제</button>
+    </section>
+  </main>
+</body>
+</html>
